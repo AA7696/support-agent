@@ -42,6 +42,27 @@ What each step taught, in my own words where possible. Each step ends with inter
 
 ---
 
+## Planning: multi-tenancy
+
+**Multi-tenant** means one deployment serves several separate customer businesses (tenants) that share code, servers and database, while never seeing each other's data.
+
+| Model | Isolation | Cost to run |
+|---|---|---|
+| Shared tables + `tenant_id` (chosen) | Enforced by every query, or by Postgres row-level security | Lowest |
+| Schema per tenant | Stronger | Migrations run once per tenant |
+| Database per tenant | Strongest | Highest |
+
+**Tenant-ready:** design the data model for many tenants (a `tenant_id` everywhere, one filter helper, the tenant taken from the login token) but run only one at first. A schema decision is cheap before the first migration and expensive after.
+
+**Row-level security (RLS):** a Postgres feature where the database itself hides rows from other tenants, so a forgotten `WHERE tenant_id = …` can't leak data. It's a version 2 hardening step.
+
+### Test yourself
+1. Why is adding `tenant_id` later harder than adding it now?
+2. Where should the current tenant come from: the request body, a URL parameter, or the login token? Why?
+3. What does row-level security protect against that a query helper doesn't?
+
+---
+
 ## Step 0.1: Repo and folder structure
 
 **Monorepo:** all parts of the project in one git repo, each in its own folder.

@@ -110,6 +110,13 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Why:** much faster than pip, a lockfile (`uv.lock`) makes installs exactly repeatable on every machine, CI and Docker image, and one tool replaces pip, venv and pyenv. It is becoming the standard, so it's a useful skill.
 - **Alternatives:** pip + `requirements.txt` (what codebase-qa uses; no real lockfile unless every version is pinned by hand); Poetry (older all-in-one tool, slower).
 
+## D-018 Tenant-ready from the first migration
+- **Status:** Accepted, 2026-12-05
+- **Decision:** the backend has a `tenants` table, and every business table (users, customers, conversations, messages, agent runs, tool calls, policies, help articles) carries a `tenant_id` from the first migration. All queries go through one helper that filters by the current tenant, and the tenant comes from the logged-in user's token. Version 1 runs a single tenant. A tenant's store connection (store-api URL and token) is tenant configuration. store-api itself stays a plain single store, because it plays one tenant's outside system.
+- **Why:** adding `tenant_id` later means touching every table, query, policy and saved agent state, which is a painful retrofit. Doing it now costs one column per table and one filter helper. Version 2 then only adds a second tenant, tenant management screens and, optionally, Postgres row-level security.
+- **Alternatives:** single-tenant now, retrofit later (simplest today, expensive later); fully multi-tenant from the start (tenant sign-up and switching, more scope before the agents work); schema per tenant or database per tenant (stronger isolation, heavier migrations and cost).
+- **Model chosen:** shared tables with `tenant_id`, the usual model for software sold as a service.
+
 ---
 
 ## Open questions
@@ -118,4 +125,5 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **O-3 Approval path:** the dashboard approves through `api`, which resumes the run. This was drawn in the diagram but not confirmed.
 - **O-4 Routing:** one specialist per request, or splitting a message into parallel requests (recommended for version 1), or agents handing off to each other.
 - **O-5 Customer identity:** logged-in customers, or guest chat checked by order number plus email.
+- ~~O-7 Multi-tenancy~~: decided, see D-018.
 - **O-6 Dashboard:** escalation queue, AI-drafted replies, how much of the trace to show, store page, notifications. Decide in Phase 7.
