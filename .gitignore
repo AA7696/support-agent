@@ -1,0 +1,47 @@
+# Local issue tracker (Matt Pocock skills): issues stay on this machine
+.scratch/
+
+# graphify knowledge graph output (rebuilt by git hooks)
+graphify-out/
+
+# Machine-specific Claude Code settings (graphify hooks use a local path)
+.claude/settings.local.json
+
+# Secrets: real values live only in .env (copy .env.example)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# Terraform: state can hold secrets and must never be committed
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+!example.tfvars
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

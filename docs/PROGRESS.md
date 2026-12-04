@@ -1,0 +1,62 @@
+# Progress
+
+What has been done so far, step by step. Updated after each step is reviewed.
+
+Status key: ✅ done · 🔄 in progress · ⏳ not started
+
+## Current step
+
+**Step 0.2: Local services with Docker Compose** ⏳. Next up: Postgres + pgvector, Redis and a local SQS stand-in running on this machine.
+
+## Planning (finished 2026-12-04)
+
+- ✅ Picked the project: a multi-agent customer-support system for a simulated online store
+- ✅ Designed the agent hierarchy: triage → department managers → worker agents → supervisor and human approval
+- ✅ Chose the stack and the AWS deployment (see [DECISIONS.md](DECISIONS.md))
+- ✅ Drew the high-level architecture diagram: https://claude.ai/artifact/UUv8a9EaMDf8YF7dVq3zQ5
+- ✅ Brainstormed the dashboard screens (open questions are kept for Phase 7)
+- ✅ Broke the project into 10 phases
+
+## Tooling (set up 2026-12-05)
+
+- ✅ Matt Pocock skills: local markdown issues under `.scratch/`, default triage labels, single-context domain docs (`docs/agents/`, `CLAUDE.md`)
+- ✅ graphify: CLAUDE.md rules, project skill in `.claude/skills/graphify`, Claude Code hooks in `.claude/settings.local.json`
+- ✅ `git init` (branch `master`) and graphify git hooks (post-commit, post-checkout, post-merge, post-rewrite) plus merge driver
+- ⏳ First graph build: once there is code to index
+
+## Roadmap
+
+| Phase | Step | Status | Date done |
+|---|---|---|---|
+| 0. Setup | 0.1 Repo and folder structure (folders, `.gitignore`, README, `.env.example`, uv chosen, first commit) | ✅ | 2026-12-05 |
+| | 0.2 Local services with Docker Compose (Postgres, Redis, local SQS) | ⏳ | |
+| 1. Mock store | 1.1 Store data model and seed data | ⏳ | |
+| | 1.2 store-api endpoints | ⏳ | |
+| | 1.3 Tests | ⏳ | |
+| 2. Backend foundation | 2.1 FastAPI app and database models | ⏳ | |
+| | 2.2 Alembic migrations | ⏳ | |
+| | 2.3 Logins and roles | ⏳ | |
+| 3. First agent | 3.1 Tool calling with the raw OpenAI API | ⏳ | |
+| | 3.2 The same agent in LangGraph | ⏳ | |
+| | 3.3 Tools that call store-api | ⏳ | |
+| 4. Multi-layer agents | 4.1 Triage and routing | ⏳ | |
+| | 4.2 Managers and workers as subgraphs | ⏳ | |
+| | 4.3 Parallel branches and merging | ⏳ | |
+| | 4.4 Supervisor | ⏳ | |
+| 5. Async and live updates | 5.1 SQS queue and worker process | ⏳ | |
+| | 5.2 Saving agent state to Postgres | ⏳ | |
+| | 5.3 Redis pub/sub and SSE | ⏳ | |
+| 6. Safety | 6.1 Policy engine | ⏳ | |
+| | 6.2 Human approval with pause and resume | ⏳ | |
+| | 6.3 Identity checks and prompt-injection defences | ⏳ | |
+| 7. Frontend | 7.1 Store page and chat widget | ⏳ | |
+| | 7.2 Inbox and conversation trace view | ⏳ | |
+| | 7.3 Approval queue and take over | ⏳ | |
+| 8. Evaluation | 8.1 Test conversations and measures | ⏳ | |
+| | 8.2 Attack tests | ⏳ | |
+| | 8.3 Multi-agent vs single agent, CI gate | ⏳ | |
+| 9. AWS | 9.1 Terraform basics and budget alerts | ⏳ | |
+| | 9.2 Network, RDS, ElastiCache, SQS | ⏳ | |
+| | 9.3 ECS Fargate, load balancer, DNS | ⏳ | |
+| | 9.4 CI/CD with OIDC, apply and destroy | ⏳ | |
+| 10. Polish | README, demo video, version 2 ideas | ⏳ | |

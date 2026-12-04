@@ -1,0 +1,121 @@
+# Architectural decisions
+
+Every important choice, why it was made, and what else was considered. Add a new entry rather than editing an old one. If a decision changes, mark the old one "Replaced by D-0xx".
+
+Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirmation) · **Open** (not decided yet)
+
+---
+
+## D-001 Domain: a simulated online store
+- **Status:** Accepted, 2026-12-04
+- **Decision:** the support agents serve a made-up online store with orders, payments and shipments.
+- **Why:** orders, refunds and shipping give the agents real actions with real consequences, which is what makes permissions and approvals meaningful.
+- **Alternatives:** a software subscription business (account and billing questions, fewer physical actions); an internet provider (troubleshooting-heavy, fewer money actions).
+
+## D-002 Hierarchical (multi-layer) agents
+- **Status:** Accepted, 2026-12-04
+- **Decision:** L1 triage → L2 department managers → L3 worker agents → L4 supervisor plus human approval.
+- **Why:** it mirrors real L1/L2/L3 support tiers. Each worker has only one or two tools, so permissions are tight: only the refund worker can move money. New departments are added as new subgraphs.
+- **Alternatives:** one agent with every tool (simplest, weakest permissions); a flat set of agents behind one router (two layers; less structure).
+- **Trade-off accepted:** more model calls per request (cost and time) and more places for errors. Mitigations: cheap models for routing, step and spending limits, a possible shortcut that skips layers for simple requests.
+
+## D-003 Version 1 scope
+- **Status:** Accepted, 2026-12-04
+- **Decision:** build an MVP first, with Orders and Billing departments only. Tech and Account departments, multiple businesses on one app, the policy editor and analytics come in version 2.
+- **Why:** every hard multi-agent idea (routing, parallel work, permissions, pause and resume, review, tracing, evaluation) is already in the MVP. Version 2 is mostly more of the same.
+- **Alternatives:** build the full version in one go (takes longer before anything is demoable).
+
+## D-004 LangGraph for orchestration
+- **Status:** Accepted, 2026-12-04
+- **Decision:** LangGraph (Python) runs the agent graph.
+- **Why:** routing, parallel branches, subgraphs, saved state and human-approval interrupts are built in. The Python version is more mature than the JavaScript one.
+- **Alternatives:** your own loop over the model API (teaches more, much more to build); CrewAI (quicker for role-based agents, less control over the flow); OpenAI Agents SDK (simpler, fewer workflow features).
+- **Note:** Step 3.1 still builds one agent by hand first, so you understand what LangGraph does for you.
+
+## D-005 OpenAI as the model provider
+- **Status:** Accepted, 2026-12-04
+- **Decision:** OpenAI for chat and embeddings, called through LangChain's chat-model wrappers.
+- **Why:** you already have a key and know how it behaves from codebase-qa. The wrappers let you switch providers with a setting.
+- **Alternatives:** Anthropic Claude; AWS Bedrock (keeps everything inside AWS).
+
+## D-006 Reuse codebase-qa's core stack
+- **Status:** Accepted, 2026-12-04
+- **Decision:** FastAPI, SQLAlchemy + Alembic, Postgres + pgvector, Redis, Next.js + Tailwind.
+- **Why:** you already know these well, so your learning goes into agents and AWS rather than new basics.
+- **Alternatives:** a Node.js/TypeScript backend (would mean LangGraph's less mature JavaScript version).
+
+## D-007 Postgres for everything stored
+- **Status:** Accepted, 2026-12-04
+- **Decision:** one Postgres database (pgvector enabled) holds app data, LangGraph saved state (`PostgresSaver`), the audit log and help-article search.
+- **Why:** one database to run, back up and secure. pgvector is good enough at this scale.
+- **Alternatives:** a separate vector database (Pinecone, Qdrant), useful at much larger scale; DynamoDB for state (the AWS-native option, but a second data store to learn and keep consistent).
+
+## D-008 SQS for the job queue
+- **Status:** Accepted, 2026-12-04
+- **Decision:** `api` puts agent runs on an SQS queue, `worker` processes them, and failed jobs go to a dead-letter queue.
+- **Why:** agent runs are slow and must not happen inside web requests. SQS is AWS's managed queue, with retries and a dead-letter queue built in, and workers can scale on how full the queue is.
+- **Alternatives:** arq or Celery on Redis (simpler, one fewer service, not AWS-native); RabbitMQ (more features, more to run).
+
+## D-009 Live updates: Redis pub/sub + SSE
+- **Status:** Accepted, 2026-12-04
+- **Decision:** the worker publishes each agent step to Redis, and `api` streams the steps to browsers with Server-Sent Events.
+- **Why:** updates only flow from server to browser, which is exactly what SSE does, and it is simpler than WebSockets. Redis connects the worker process to the api process.
+- **Alternatives:** WebSockets (two-way, more complex); the browser polling every few seconds (simple, laggy and wasteful); Postgres LISTEN/NOTIFY (one fewer service, less suited to high volume).
+
+## D-010 Deploy on AWS managed services
+- **Status:** Accepted, 2026-12-04
+- **Decision:** ECS Fargate (web, api, worker, store-api), RDS PostgreSQL, ElastiCache Redis, SQS, ALB, Route 53 + ACM, ECR, SSM Parameter Store, CloudWatch, AWS Budgets.
+- **Why:** learning AWS is a goal of this project, and this is a skill codebase-qa (one EC2 server with Docker Compose) didn't cover.
+- **Alternatives:** same EC2 server as codebase-qa (cheapest); managed platforms such as Vercel + Railway + Neon; Kubernetes on EKS (overkill); Lambda (15-minute limit, a poor fit for long, pausable agent runs).
+
+## D-011 Next.js runs on Fargate too
+- **Status:** Accepted, 2026-12-04
+- **Decision:** the frontend is a Fargate container like the other services.
+- **Why:** one way to deploy everything.
+- **Alternatives:** Amplify Hosting (managed, preview deploys for each PR).
+
+## D-012 Terraform for infrastructure
+- **Status:** Accepted, 2026-12-04
+- **Decision:** all AWS resources are defined in Terraform.
+- **Why:** widely used across companies and clouds, so it appears on more job ads. It lets the whole environment be created and destroyed on demand (D-014).
+- **Alternatives:** AWS CDK in Python (stays in Python, AWS only); CloudFormation (verbose); clicking in the console (can't be repeated).
+
+## D-013 Production environment only
+- **Status:** Accepted, 2026-12-04
+- **Decision:** no staging environment.
+- **Why:** a staging environment roughly doubles the cost. The CI evaluation gate and local Docker Compose catch problems first.
+- **Alternatives:** a staging environment that is torn down when not in use.
+
+## D-014 Running mode: on demand now, always on later
+- **Status:** Accepted, 2026-12-04
+- **Decision:** while building, run `terraform apply` only to test on AWS and `terraform destroy` afterwards (final RDS snapshot first). Once finished, keep it running for job hunting.
+- **Why:** you pay for managed services every hour they exist, even when idle. A recorded demo video covers the times the site is down.
+- **Alternatives:** always on (most expensive); on during scheduled hours only (partial savings).
+
+## D-015 Monorepo; api and worker share one package
+- **Status:** Accepted, 2026-12-05 (built in Step 0.1)
+- **Decision:** one git repo. `backend/support_agent` is one Python package with two entry points (api, worker). `store_api` is separate and reached only over HTTP.
+- **Why:** one commit can change every part together, with one CI pipeline. api and worker share models and agent code. store_api plays the part of an outside system.
+- **Alternatives:** one repo per service; monorepo build tools such as Nx or Turborepo (overkill).
+
+## D-016 Agent tooling: local issues and graphify
+- **Status:** Accepted, 2026-12-05
+- **Decision:** Matt Pocock's engineering skills with issues as local markdown files under `.scratch/` (gitignored) and the default triage labels. graphify maintains a knowledge graph of the code for Claude Code.
+- **Why:** a solo project with no remote yet; same setup as codebase-qa. graphify lets Claude answer questions about the code from a small graph instead of reading many files.
+- **Alternatives:** GitHub Issues (needs a GitHub repo; visible to others); no graph (Claude greps raw files).
+
+## D-017 uv for Python dependencies
+- **Status:** Accepted, 2026-12-05
+- **Decision:** uv manages Python versions, virtual environments, dependencies and the lockfile. The `pyproject.toml` files are created in Step 1.1, when the first Python service is written.
+- **Why:** much faster than pip, a lockfile (`uv.lock`) makes installs exactly repeatable on every machine, CI and Docker image, and one tool replaces pip, venv and pyenv. It is becoming the standard, so it's a useful skill.
+- **Alternatives:** pip + `requirements.txt` (what codebase-qa uses; no real lockfile unless every version is pinned by hand); Poetry (older all-in-one tool, slower).
+
+---
+
+## Open questions
+- **O-1 Tracing:** only your own trace tables, or Langfuse Cloud as well? (Self-hosting Langfuse is too heavy.)
+- ~~O-2 Python dependency tool~~: decided, see D-017.
+- **O-3 Approval path:** the dashboard approves through `api`, which resumes the run. This was drawn in the diagram but not confirmed.
+- **O-4 Routing:** one specialist per request, or splitting a message into parallel requests (recommended for version 1), or agents handing off to each other.
+- **O-5 Customer identity:** logged-in customers, or guest chat checked by order number plus email.
+- **O-6 Dashboard:** escalation queue, AI-drafted replies, how much of the trace to show, store page, notifications. Decide in Phase 7.
