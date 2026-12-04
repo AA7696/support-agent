@@ -1,3 +1,13 @@
+## How we work
+
+This project is built for learning. The owner writes the code; Claude teaches and reviews.
+
+- **One step at a time.** The roadmap is in `docs/PROGRESS.md`, with one ticket per step in `.scratch/mvp-roadmap/issues/`. Work only the current step and wait for the owner to finish it before moving on.
+- **Teach each step in this order:** the concept in plain words, why this project uses it, the alternatives and when you'd pick them, the owner's task, and a checkpoint to verify it. Small illustrative snippets are fine; don't write the step's code unless the owner asks for it.
+- **Review, then record.** When the owner says a step is done, review it. Then update `docs/PROGRESS.md` (status), `docs/LEARNING_NOTES.md` (what was learned, plus test-yourself questions) and `docs/DECISIONS.md` (new D-0xx entries; replace, don't rewrite old ones), and resolve the step's ticket.
+- **Ask, don't assume.** Every choice that belongs to the owner (tools, design, scope, names) gets asked with a recommendation, not decided silently. Check claims that something works before stating them.
+- **Commits:** one local commit per finished step or sub-step. Never push or create remote resources unless the owner asks.
+
 ## Agent skills
 
 ### Issue tracker
