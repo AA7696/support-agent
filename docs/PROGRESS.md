@@ -23,6 +23,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 - ✅ graphify: CLAUDE.md rules, project skill in `.claude/skills/graphify`, Claude Code hooks in `.claude/settings.local.json`
 - ✅ `git init` (branch `master`) and graphify git hooks (post-commit, post-checkout, post-merge, post-rewrite) plus merge driver
 - ⏳ First graph build: once there is code to index
+- ✅ Every step added to the local issue tracker as one ticket each (32 tickets, with blocking edges), in `.scratch/mvp-roadmap/` (not in git)
 
 ## Roadmap
 
