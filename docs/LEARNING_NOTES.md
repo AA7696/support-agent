@@ -360,3 +360,48 @@ Every error carries a stable machine-readable `code` (for program logic) and a `
 7. Coverage says 100%. Does that mean the code is correct? Why not?
 8. How can you check that a test suite actually catches bugs?
 9. Removing the row lock didn't fail the identical-retries test. Why not, and is that a problem?
+
+---
+
+## Step 2.1: Backend FastAPI app and database models
+
+**What was built:** the support backend's foundation: settings, seven database tables that all belong to a tenant, a filter that keeps tenants apart automatically, health checks, and a worker that starts from the same package as the api.
+
+**Layered backend.** `api/` (HTTP) → services (from Phase 3) → `db/` (models, sessions, tenant filter), with `config` underneath. Each layer only talks to the one below. `worker/` is a second entry point that uses `config` and `db` without `api`, so the two processes share one definition of every table (D-015).
+
+**Settings from the environment.** pydantic-settings reads environment variables, or `.env` locally. Secrets never get a default in code: on AWS they come from SSM Parameter Store as environment variables. `extra="ignore"` lets one `.env` hold several services' settings.
+
+**The automatic tenant filter.**
+- Every session records its tenant in `session.info`.
+- `do_orm_execute` runs before every ORM query and attaches `with_loader_criteria(TenantScoped, tenant_id == current)`. That covers selects, joins, counts, relationship loads, bulk `update()` and `delete()`.
+- `before_flush` runs before writes: it stamps new rows with the tenant, and refuses rows for another tenant or moving a row to another tenant.
+- **Fail closed:** no tenant means an error, not "see everything". Seeing every tenant needs `all_tenants_session()`, by name.
+- Raw SQL (`text()`) bypasses the ORM and so the filter.
+- **Prove it with planted bad data.** A shop-b message attached to shop-a's conversation must still be invisible to shop-a. Without that bad row, the relationship test passed even with the filter switched off.
+
+**Async SQLAlchemy.** `create_async_engine`, `AsyncSession`, `await session.execute(...)`.
+- Lazy loading is forbidden, because it would hide I/O behind attribute access. Load relationships with `selectinload`.
+- `expire_on_commit=False` matters even more here, because async sessions can't silently reload expired attributes.
+- `run_sync` runs sync-only helpers such as `metadata.create_all`.
+
+**Event loops on Windows.** asyncio's default loop on Windows is the Proactor loop. psycopg's async mode needs the Selector loop, so uvicorn gets `loop="asyncio:SelectorEventLoop"`, the worker gets `asyncio.run(..., loop_factory=SelectorEventLoop)`, and the tests set it in the anyio backend. Linux uses a Selector loop already.
+
+**UUID primary keys.** Not guessable (`/conversations/1043` invites guessing the neighbours), safe in URLs, SSE channels and queue messages, and creatable before the insert. Costs: bigger than integers, and random order is less friendly to indexes. UUIDv7, time-ordered, fixes the second point (Python 3.14 / Postgres 18).
+
+**`now()` vs `clock_timestamp()`.** In Postgres, `now()` is the start of the *transaction*, so every row in one transaction gets the same time. `clock_timestamp()` is the real time at each call. Use it when order within a transaction matters.
+
+**Liveness vs readiness.** Liveness means "the process is up" (no dependencies). Readiness means "it can serve" (checks the database). If one health check did both, a database blip would make the load balancer replace every container at once.
+
+**Secrets by reference.** The tenants table stores the *name* of the store token (`STORE_API_TOKEN`, or an SSM parameter path), not the value. A database leak doesn't leak credentials, and rotating a secret doesn't touch the database.
+
+### Test yourself
+1. Why does the worker import `config` and `db` from the same package as the api instead of having its own copies?
+2. How does the tenant filter cover a `selectinload` of `conversation.messages`, and how did the test prove it?
+3. What happens if code opens a plain session without a tenant and queries conversations? Why is that better than returning everything?
+4. Which kind of query bypasses the tenant filter, and why?
+5. Why can't an async session lazy-load `conversation.messages`, and what do you do instead?
+6. Why does psycopg's async mode need a different event loop on Windows?
+7. Give two advantages and one cost of UUID primary keys.
+8. Three messages written in one transaction came back with the same `created_at`. Why, and what fixed it?
+9. Why does `/health/live` not check the database?
+10. Why store the name of the store token rather than the token itself?

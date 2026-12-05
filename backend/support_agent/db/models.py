@@ -1,0 +1,197 @@
+"""The support backend's tables. Every table except `tenants` belongs to one tenant."""
+
+import uuid
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import (
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from support_agent.db.base import (
+    Base,
+    CreatedAt,
+    TenantScoped,
+    UUIDPrimaryKey,
+    status_column,
+)
+
+# --- Allowed values -------------------------------------------------------------
+
+
+class UserRole(StrEnum):
+    ADMIN = "admin"  # manages users and settings
+    AGENT = "agent"  # handles conversations, approves actions
+    VIEWER = "viewer"  # read-only
+
+
+class ConversationStatus(StrEnum):
+    AI_HANDLING = "ai_handling"
+    NEEDS_APPROVAL = "needs_approval"  # a run is paused, waiting for a person (Phase 6)
+    HUMAN_HANDLING = "human_handling"  # a staff member took over (Step 7.3)
+    RESOLVED = "resolved"
+
+
+class MessageSender(StrEnum):
+    CUSTOMER = "customer"
+    AI = "ai"
+    STAFF = "staff"
+    SYSTEM = "system"  # e.g. "A staff member joined the conversation"
+
+
+class AgentRunStatus(StrEnum):
+    QUEUED = "queued"  # on the SQS queue, not picked up yet
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"  # paused by the policy engine
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class ToolCallStatus(StrEnum):
+    PROPOSED = "proposed"  # the model asked for it; not run yet
+    EXECUTED = "executed"
+    REJECTED = "rejected"  # denied by policy or by a person
+    FAILED = "failed"  # ran, but the tool returned an error
+
+
+class PolicyDecision(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    NEEDS_APPROVAL = "needs_approval"
+
+
+# --- Tables ---------------------------------------------------------------------
+
+
+class Tenant(UUIDPrimaryKey, CreatedAt, Base):
+    """A business using Support Agent. Not tenant-scoped itself."""
+
+    __tablename__ = "tenants"
+
+    slug: Mapped[str] = mapped_column(String(50), unique=True)  # e.g. "shop-a"
+    name: Mapped[str] = mapped_column(String(200))
+    # The tenant's store connection (D-018). The token itself is never stored here:
+    # this is the *name* of the secret (an env var locally, an SSM parameter on AWS),
+    # so a database dump or SQL injection can't reveal store credentials.
+    store_api_url: Mapped[str] = mapped_column(String(300))
+    store_api_token_ref: Mapped[str] = mapped_column(String(200))
+
+
+class User(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """A staff member who logs in to the dashboard (logins in Step 2.3)."""
+
+    __tablename__ = "users"
+
+    # Unique across all tenants: at login the tenant isn't known yet, only the email.
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    role: Mapped[UserRole] = mapped_column(status_column(UserRole))
+    password_hash: Mapped[str | None] = mapped_column(String(255))  # set in Step 2.3
+    is_active: Mapped[bool] = mapped_column(default=True)
+
+
+class Customer(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """A shopper who chats with support. The same email may shop at two tenants."""
+
+    __tablename__ = "customers"
+    __table_args__ = (UniqueConstraint("tenant_id", "email", name="uq_customers_tenant_email"),)
+
+    email: Mapped[str] = mapped_column(String(255))
+    name: Mapped[str | None] = mapped_column(String(120))
+
+    conversations: Mapped[list["Conversation"]] = relationship(back_populates="customer")
+
+
+class Conversation(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    __tablename__ = "conversations"
+    __table_args__ = (
+        # The inbox lists a tenant's conversations, most recent first.
+        Index("ix_conversations_tenant_last_message", "tenant_id", "last_message_at"),
+    )
+
+    customer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("customers.id"), index=True)
+    status: Mapped[ConversationStatus] = mapped_column(
+        status_column(ConversationStatus), default=ConversationStatus.AI_HANDLING
+    )
+    # The staff member who took over, if any (Step 7.3).
+    assigned_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    subject: Mapped[str | None] = mapped_column(String(200))
+    last_message_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    customer: Mapped[Customer] = relationship(back_populates="conversations")
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="conversation", order_by="Message.created_at"
+    )
+    agent_runs: Mapped[list["AgentRun"]] = relationship(back_populates="conversation")
+
+
+class Message(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    __tablename__ = "messages"
+    __table_args__ = (
+        # A staff message must say which staff member wrote it.
+        CheckConstraint("sender <> 'staff' OR author_user_id IS NOT NULL", name="staff_has_author"),
+    )
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"), index=True)
+    sender: Mapped[MessageSender] = mapped_column(status_column(MessageSender))
+    author_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    content: Mapped[str] = mapped_column(Text)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+class AgentRun(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """One run of the agent graph, answering one customer message (Phases 4-5)."""
+
+    __tablename__ = "agent_runs"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"), index=True)
+    # The customer message that started this run.
+    trigger_message_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("messages.id"))
+    status: Mapped[AgentRunStatus] = mapped_column(
+        status_column(AgentRunStatus), default=AgentRunStatus.QUEUED
+    )
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    # Totals for the trace view and cost limits. Cost in millionths of a US dollar,
+    # an integer for the same reason money is paise in the store: no float rounding.
+    input_tokens: Mapped[int] = mapped_column(default=0)
+    output_tokens: Mapped[int] = mapped_column(default=0)
+    cost_micro_usd: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="agent_runs")
+    tool_calls: Mapped[list["ToolCall"]] = relationship(
+        back_populates="agent_run", order_by="ToolCall.created_at"
+    )
+
+
+class ToolCall(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """A tool an agent asked to use, what the policy decided, and what happened."""
+
+    __tablename__ = "tool_calls"
+
+    agent_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    agent_name: Mapped[str] = mapped_column(String(80))  # e.g. "refund_worker"
+    tool_name: Mapped[str] = mapped_column(String(80))  # e.g. "issue_refund"
+    arguments: Mapped[dict[str, Any]]  # JSONB: what the model asked for
+    result: Mapped[dict[str, Any] | None]  # JSONB: what the tool returned
+    status: Mapped[ToolCallStatus] = mapped_column(
+        status_column(ToolCallStatus), default=ToolCallStatus.PROPOSED
+    )
+    policy_decision: Mapped[PolicyDecision | None] = mapped_column(
+        status_column(PolicyDecision)
+    )  # filled in by the policy engine (Step 6.1)
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    error: Mapped[str | None] = mapped_column(Text)
+
+    agent_run: Mapped[AgentRun] = relationship(back_populates="tool_calls")

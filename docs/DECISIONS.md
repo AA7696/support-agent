@@ -167,6 +167,29 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Why:** the most important rules live in Postgres itself (unique idempotency key, CHECK constraints, row locks). A mock or SQLite would pass while production failed. Rollback isolation keeps the suite fast (96 tests in about 8 s) and order-independent. The race tests are the only proof the locking works; deleting the row lock makes two of them fail.
 - **Alternatives:** mocking the database (fast, doesn't test the rules that matter); SQLite in memory (different locking and constraint behaviour); re-seeding before every test (simpler, several times slower); Testcontainers starting a fresh Postgres per run (cleanest isolation, slower, and Docker Compose already gives us Postgres).
 
+## D-025 Backend foundation: async SQLAlchemy and an automatic tenant filter
+- **Status:** Accepted, 2026-12-05 (built in Step 2.1)
+- **Decision:**
+  - **Project:** `backend/` is its own uv project. Package `support_agent` keeps the Step 0.1 layout (no `src/`), with two entry points: `support-api` (port 8002) and `support-worker`.
+  - **Async database access:** async SQLAlchemy 2.1 with psycopg 3. On Windows the api, the worker and the tests run on `asyncio.SelectorEventLoop`, because psycopg's async mode refuses the default Proactor loop.
+  - **Tables:** seven of them: tenants, users, customers, conversations, messages, agent_runs, tool_calls. Ids are random UUIDs. `created_at` uses `clock_timestamp()`. Cost is integer micro-USD. Arguments and results are JSONB.
+  - **Tenant filter:** every table except `tenants` has `tenant_id`, enforced by one module (`db/tenancy.py`) through two SQLAlchemy events.
+    - `do_orm_execute` adds `with_loader_criteria(tenant_id = …)` to every select, update and delete, including joins and relationship loads.
+    - `before_flush` stamps new rows with the session's tenant and refuses cross-tenant inserts and moves.
+    - A session with no tenant can't touch tenant tables (fails closed). `all_tenants_session()` is the explicit exception, for login lookups and admin scripts.
+  - **Store token:** the tenant's store-api token is stored as a reference (`store_api_token_ref`), never as the value.
+  - **Health checks:** `/health/live` has no dependencies; `/health/ready` checks the database and returns 503 when it's down.
+  - **Schema:** in this step only the tests create tables. The dev schema waits for Alembic (Step 2.2).
+- **Why:**
+  - **Async:** the backend will stream live updates (SSE) and wait on slow model and store-api calls, and async lets one process wait on many at once. Async sessions also forbid lazy loading, which prevents N+1 queries.
+  - **Automatic filter:** one place, applied to every query, can't be forgotten the way a per-query helper can. Failing closed turns a missing tenant into an error instead of a leak.
+  - **UUIDs:** they go into URLs, SSE channels and queue messages without being guessable, and can be created before insert.
+  - **`clock_timestamp()`:** `now()` gives every row in one transaction the same time, which loses message order (found by a test).
+  - **Token reference:** a database dump or SQL injection can't reveal store credentials.
+  - **Separate health checks:** a database blip doesn't make the load balancer kill every container.
+  - **Port 8002:** 8000 is taken on this machine.
+- **Alternatives:** an explicit `scoped(query, tenant_id)` helper (readable, but every query must remember it); Postgres row-level security now (strongest, planned for version 2); sync SQLAlchemy like store_api (simpler, but a thread per waiting request); asyncpg instead of psycopg (works with the Proactor loop, but LangGraph's Postgres saver uses psycopg, so there would be two drivers); integer ids (guessable); composite foreign keys `(tenant_id, id)` so the database rejects cross-tenant references (extra safety, more complex keys; consider with RLS in version 2).
+
 ---
 
 ## Open questions

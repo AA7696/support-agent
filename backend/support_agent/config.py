@@ -1,0 +1,31 @@
+"""Settings for the api and the worker, read from environment variables or the repo's .env.
+
+Both processes import this one module, so they always agree on configuration.
+Nothing secret has a default here: secrets come only from the environment.
+"""
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# support_agent/config.py -> parents[2] is the repo root, where .env lives.
+REPO_ROOT_ENV = Path(__file__).resolve().parents[2] / ".env"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=REPO_ROOT_ENV,  # ignored if missing (e.g. in Docker, where env vars are set)
+        extra="ignore",  # .env also holds store_api's settings
+    )
+
+    # Postgres + pgvector. psycopg 3 serves both the sync and the async engine.
+    database_url: str = "postgresql+psycopg://support:support@127.0.0.1:5434/support_agent"
+    # Log every SQL statement (handy while learning; noisy otherwise).
+    sql_echo: bool = False
+
+    api_host: str = "127.0.0.1"
+    # 8000 is taken on this machine (codebase-qa); 8001 is store_api.
+    api_port: int = 8002
+
+
+settings = Settings()

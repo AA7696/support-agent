@@ -56,6 +56,13 @@ Start the mock store's HTTP API (needs `STORE_API_TOKEN` in `.env`; docs at http
 cd store_api && uv run store-api
 ```
 
+Start the support backend (docs at http://127.0.0.1:8002/docs) or check the worker:
+
+```bash
+cd backend && uv run support-api
+cd backend && uv run support-worker
+```
+
 ## Project docs
 
 - [docs/PROGRESS.md](docs/PROGRESS.md): what has been built so far
