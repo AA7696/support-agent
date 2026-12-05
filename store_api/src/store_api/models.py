@@ -185,6 +185,9 @@ class Payment(Base):
     # Set on refunds by the caller (Step 1.2). A repeat request with the same key
     # hits this unique constraint instead of refunding twice.
     idempotency_key: Mapped[str | None] = mapped_column(String(80), unique=True)
+    # A hash of what the refund request asked for. A retry with the same key must ask
+    # for the same thing; the same key with a different request is refused.
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
     reason: Mapped[str | None] = mapped_column(String(200))  # why a refund was given
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

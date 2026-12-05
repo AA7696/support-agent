@@ -265,3 +265,55 @@ token / widget key → tenant_id → api context → (DB filter, job message) �
 7. Why can the store's reset drop and rebuild everything, while the backend will need Alembic migrations?
 8. Seeding fails halfway through a reset. What state is the database in, and why?
 9. Why does the seed data use a fixed random seed and dates relative to today?
+
+---
+
+## Step 1.2: store-api endpoints
+
+**What was built:** the store's HTTP front desk, protected by a password. Agents can look up orders, shipments and payments, and change addresses, cancel orders and refund, under rules the store enforces. A refund can never happen twice.
+
+**API contract.** The promise between a service and its callers: URLs, inputs, outputs and errors. Once callers depend on it, changing it breaks them. Response models (Pydantic schemas) are kept separate from database models, so internal ids never leak and tables can change freely.
+
+**REST.** URLs name things (`/orders/ORD-10003/refunds`), and methods say what to do: `GET` reads, `PUT` replaces, `POST` creates or triggers an action. Status codes tell the caller what kind of outcome it got:
+
+| Code | Meaning here |
+|---|---|
+| 200 / 201 | OK / something was created |
+| 401 | No token or a wrong token |
+| 404 | No such order |
+| 409 | Request is fine, but the order's state forbids it (shipped, nothing left to refund) |
+| 422 | The request itself is malformed (missing field, bad PIN code) |
+| 500 | Our bug; details go to the log, never to the caller |
+
+Every error carries a stable machine-readable `code` (for program logic) and a `message` (for people).
+
+**Idempotency.** Doing a request twice has the same effect as doing it once. It matters because a response can be lost after the work was done, and the caller retries.
+- **Idempotent by nature:** "set the address to X", or "cancel" on an already-cancelled order. The end state is the same.
+- **Needs a key:** every "refund ₹799" moves money. The caller sends a unique `Idempotency-Key` per intended refund. The same key with the same request returns the original. The same key with a different request is refused, because it means a bug on the caller's side.
+- The **unique constraint** on the key makes it race-proof: two simultaneous inserts can't both succeed.
+
+**Race conditions and row locks.** Two different refunds at once could both read "₹1,547 refundable" and both refund it. `SELECT ... FOR UPDATE` locks the order row until the transaction ends, so the second request waits, then sees ₹0. Checking in code first ("is there enough left?") isn't enough on its own, because both checks can pass before either writes.
+
+**Service-to-service authentication.** There are no users, just a shared secret in `Authorization: Bearer <token>`.
+- Compare with `secrets.compare_digest`: `==` stops at the first wrong character, and attackers can time that to guess the token one character at a time.
+- **Fail closed:** no configured token means the server won't start, rather than running open.
+- The token comes from `.env` locally and from SSM Parameter Store on AWS, never from code.
+
+**Layers.** `routes` reads HTTP, `services` holds the rules (no HTTP, so they're testable directly), `schemas` is the contract, and `errors` turns failures into the JSON shape. A router-level dependency (`dependencies=[Depends(require_token)]`) protects every route at once, so no route can forget it.
+
+**N+1 queries.** Building a response that touches `order.items` and then `item.product` can run one query per row. `selectinload` loads related rows up front in a few queries.
+
+**Don't reveal who's a customer.** An unknown email returns `[]`, not 404, so the endpoint can't be used to test which emails belong to customers.
+
+**Where policy lives.** The store has no ₹2,000 approval limit. Like a bank or a payment provider, it executes what an authorised caller asks. Business policy belongs to the support system (Phase 6).
+
+### Test yourself
+1. When should an API return 409 instead of 422? Give an example of each from this store.
+2. An agent's refund request times out. What should it do, and what does the store do when the retry arrives?
+3. Why does the store refuse the same `Idempotency-Key` with a different amount instead of just making the new refund?
+4. Two different refund requests for the same order arrive at the same moment. Walk through what the row lock does.
+5. Why is "check refundable, then insert" in code not enough to prevent over-refunding?
+6. Why compare tokens with `secrets.compare_digest` instead of `==`?
+7. Why does an unknown email return an empty list rather than 404?
+8. Why doesn't the store enforce the ₹2,000 approval limit?
+9. What is the N+1 query problem, and how does `selectinload` avoid it?

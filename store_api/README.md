@@ -1,17 +1,49 @@
 # store_api
 
 The mock online store. It owns its own `store` database and plays an outside system: the
-support backend never reads its tables, only its HTTP API (Step 1.2).
+support backend never reads its tables, only its HTTP API.
 
 ```bash
 uv sync               # install dependencies from uv.lock
 uv run store-reset    # create the store database if needed, rebuild the tables, load seed data
+uv run store-api      # start the HTTP API on http://127.0.0.1:8001 (docs at /docs)
 uv run ruff check src && uv run ruff format src   # lint and format
 uv run mypy src       # type-check (strict)
 ```
 
 Needs Postgres from the repo's Docker Compose (`docker compose up -d`). The connection comes from
 `STORE_DATABASE_URL` in the repo's `.env`.
+
+## HTTP API
+
+Every endpoint except `/health` needs `Authorization: Bearer <STORE_API_TOKEN>` (from `.env`).
+In `/docs`, click **Authorize** and paste the token.
+
+| Method and path | Does |
+|---|---|
+| `GET /health` | Liveness check, no token |
+| `GET /orders?email=` | A customer's orders, newest first (unknown email: empty list) |
+| `GET /orders/{order_number}` | Status, items, shipping address, total |
+| `GET /orders/{order_number}/shipments` | Carrier, tracking, status, expected delivery |
+| `GET /orders/{order_number}/payments` | Charges, refunds, amount still refundable |
+| `PUT /orders/{order_number}/shipping-address` | Replace the address; only before shipping |
+| `POST /orders/{order_number}/cancel` | Cancel before shipping; anything paid is refunded in full |
+| `POST /orders/{order_number}/refunds` | Refund part or all; needs an `Idempotency-Key` header |
+
+Money is integer paise (`54900` = Rs 549.00). Every error has the shape
+`{"error": {"code": "...", "message": "..."}}`; branch on `code`, show `message`.
+
+| Status | Codes |
+|---|---|
+| 401 | `unauthorized` |
+| 404 | `order_not_found` |
+| 409 | `address_locked`, `cannot_cancel`, `exceeds_refundable`, `nothing_to_refund`, `idempotency_key_reused` |
+| 422 | `invalid_request` (with a `details` list of fields) |
+| 500 | `internal_error` (details only in the server log) |
+
+**Refund retries:** send a new unique `Idempotency-Key` (e.g. a UUID) for each refund you
+intend. If the response is lost, retry with the same key and body: you get the original
+refund back (`200` with `Idempotent-Replayed: true`) and no money moves twice.
 
 ## Seed data
 

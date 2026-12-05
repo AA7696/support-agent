@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # src/store_api/config.py -> parents[3] is the repo root, where .env lives.
@@ -16,6 +17,12 @@ class Settings(BaseSettings):
 
     # The store's own database on the shared Postgres server (see D-021).
     store_database_url: str = "postgresql+psycopg://support:support@127.0.0.1:5434/store"
+
+    # Shared secret callers send as "Authorization: Bearer <token>". No default on
+    # purpose: without it the API refuses to start rather than run unprotected.
+    # SecretStr hides the value in logs and error messages.
+    store_api_token: SecretStr | None = None
+    store_api_port: int = 8001
 
 
 settings = Settings()

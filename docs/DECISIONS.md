@@ -143,6 +143,19 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Why:** on Windows, `localhost` resolves to IPv6 `::1` first. Compose publishes the ports on IPv4 `127.0.0.1` only (D-020), and psycopg hung on `::1` instead of falling back: forever without a timeout, 5 s with one. `127.0.0.1` connects in 0.05 s.
 - **Alternatives:** also publish ports on `[::1]` (two bindings per service); set `connect_timeout` everywhere (still a delay on every connection).
 
+## D-023 store-api contract
+- **Status:** Accepted, 2026-12-05 (built in Step 1.2)
+- **Decision:** a FastAPI service on port 8001 (`uv run store-api`).
+  - **Auth:** every endpoint except `/health` needs `Authorization: Bearer <STORE_API_TOKEN>`, compared in constant time. The server refuses to start without a token.
+  - **Endpoints:** reads for orders (by number, or by customer email), shipments and payments (with the refundable amount). Actions: replace the shipping address and cancel (both only before shipping), and refund.
+  - **Errors:** one shape, `{"error": {"code", "message"}}`, with 401 / 404 / 409 (valid request, but the order's state forbids it) / 422 (malformed request) / 500 (`internal_error`, details only in the log).
+  - **Cancel:** a paid order is cancelled and refunded in full under the fixed key `cancel-<order>`. Cancelling it again returns the same result.
+  - **Refunds:** need an `Idempotency-Key` header. A repeat with the same key and the same request returns the original refund (200, `Idempotent-Replayed: true`). The same key with a different request (compared by `request_fingerprint`, a SHA-256 of order, amount and reason) gets 409. A row lock on the order (`SELECT ... FOR UPDATE`) serialises refunds, so their total can't exceed what was paid. The unique key constraint is the final guard.
+  - **No support policy in the store:** no approval limit and no customer verification. It executes what an authenticated caller asks.
+  - **Layers:** `routes` (HTTP) → `services` (rules, no HTTP) → `models`. `schemas` is the contract and is kept separate from the tables.
+- **Why:** agents need machine-readable outcomes to explain to customers. Networks drop responses, so money actions must be safe to retry, as with Stripe's idempotency keys. Policy belongs to the support system (Phase 6), the way a bank doesn't decide a shop's refund rules. Separate shipments and payments endpoints let each worker agent get only the tools it needs (D-002). Rules without HTTP can be tested directly.
+- **Alternatives:** 400 or 422 for state conflicts (blurs "fix your request" and "the order can't do that"); refunds without keys, checking "already refunded?" in code (loses races); a request-hash column skipped in favour of comparing amounts (can't tell "refund everything" from an explicit amount); approval limits inside the store (policy hidden in the wrong system); cancel without an automatic refund (an extra step every agent must remember).
+
 ---
 
 ## Open questions

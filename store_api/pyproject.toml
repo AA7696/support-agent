@@ -9,14 +9,18 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "faker>=40.69.0",
+    "fastapi>=0.165.2",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.4",
     "sqlalchemy>=2.1.10",
+    "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
 # `uv run store-reset` runs store_api.reset.main()
 store-reset = "store_api.reset:main"
+# `uv run store-api` starts the HTTP API on 127.0.0.1:8001
+store-api = "store_api.app:main"
 
 [build-system]
 requires = ["uv_build>=0.10.0,<0.11.0"]
@@ -35,6 +39,7 @@ plugins = ["pydantic.mypy"]
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.18.0",
     "mypy>=2.4.1",
     "ruff>=0.17.6",
 ]

@@ -50,6 +50,12 @@ Load the mock store's data (creates the `store` database on first run; safe to r
 cd store_api && uv run store-reset
 ```
 
+Start the mock store's HTTP API (needs `STORE_API_TOKEN` in `.env`; docs at http://127.0.0.1:8001/docs):
+
+```bash
+cd store_api && uv run store-api
+```
+
 ## Project docs
 
 - [docs/PROGRESS.md](docs/PROGRESS.md): what has been built so far

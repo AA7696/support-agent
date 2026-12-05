@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 1.2: store-api endpoints** ⏳. Next up: a FastAPI service that exposes the store over HTTP (look up orders, track shipments, change an address, cancel, list payments, refund), protected by a service token.
+**Step 1.3: store-api tests** ⏳. Next up: pytest tests for every store endpoint and business rule, including refund idempotency, against a real test database.
 
 ## Planning (finished 2026-12-04)
 
@@ -32,7 +32,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | 0. Setup | 0.1 Repo and folder structure (folders, `.gitignore`, README, `.env.example`, uv chosen, first commit) | ✅ | 2026-12-05 |
 | | 0.2 Local services with Docker Compose (Postgres 17 + pgvector, Redis, ElasticMQ for SQS; volumes, health checks, `.env.example`, LF line endings) | ✅ | 2026-12-05 |
 | 1. Mock store | 1.1 Store data model and seed data (first uv project, separate `store` database, 6 tables, 12 story orders + 40 filler, `uv run store-reset`) | ✅ | 2026-12-05 |
-| | 1.2 store-api endpoints | ⏳ | |
+| | 1.2 store-api endpoints (FastAPI on port 8001, bearer token, 4 read + 3 action endpoints, one error shape, idempotent refunds with row locks) | ✅ | 2026-12-05 |
 | | 1.3 Tests | ⏳ | |
 | 2. Backend foundation | 2.1 FastAPI app and database models | ⏳ | |
 | | 2.2 Alembic migrations | ⏳ | |
