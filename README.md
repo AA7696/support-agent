@@ -40,9 +40,15 @@ docker compose down -v        # stop and delete all local data
 
 | Service | From your machine | From another Compose service |
 |---|---|---|
-| Postgres | `localhost:5434` | `postgres:5432` |
-| Redis | `localhost:6380` | `redis:6379` |
-| SQS (ElasticMQ) | `http://localhost:9324` | `http://sqs:9324` |
+| Postgres | `127.0.0.1:5434` | `postgres:5432` |
+| Redis | `127.0.0.1:6380` | `redis:6379` |
+| SQS (ElasticMQ) | `http://127.0.0.1:9324` | `http://sqs:9324` |
+
+Load the mock store's data (creates the `store` database on first run; safe to repeat):
+
+```bash
+cd store_api && uv run store-reset
+```
 
 ## Project docs
 

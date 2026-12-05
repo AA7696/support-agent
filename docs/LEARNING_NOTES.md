@@ -207,3 +207,61 @@ token / widget key → tenant_id → api context → (DB filter, job message) �
 6. Why use a dead-letter queue instead of retrying a failing job forever?
 7. Why does a shell script written on Windows fail inside a Linux container, and how does `.gitattributes` prevent it?
 8. Why point code at SQS through an endpoint setting rather than hard-coding a URL?
+
+---
+
+## Step 1.1: Store data model and seed data
+
+**What was built:** the mock store's own `store` database with six tables, filled with the same realistic data every time by `uv run store-reset`. It is the first uv project in the repo.
+
+**Why the store owns its data.** store_api plays an outside system such as Shopify. Your support app could never read Shopify's database, only call its API. Keeping the store in its own database means no backend code can take a shortcut past the API, and so past the agents' permission checks.
+
+**Relational modelling.**
+- **Primary key:** every row's unique id.
+- **Foreign key:** a column pointing at another table's row (`orders.customer_id → customers.id`). The database refuses an order for a customer that doesn't exist.
+- **Unique constraint:** no two customers with one email, no two orders with one order number.
+- **Check constraint:** a rule every row must pass, e.g. `price_paise > 0`, or a status from a fixed list.
+- **Index:** Postgres indexes primary keys and unique columns itself, but **not foreign keys**. Without `index=True` on `orders.customer_id`, "all orders of customer 5" scans the whole table.
+
+**Rules for data that involves money and history.**
+- **Money is whole paise in integers.** In floating point `0.1 + 0.2 = 0.30000000000000004`.
+- **Keep facts from the moment they happened.** Order items keep the price at purchase, and orders keep the shipping address. Product prices and customer addresses change later; past orders must not.
+- **One fact in one place.** "Refunded" is not an order status: it comes from summing the order's payments. If both existed they could disagree.
+- **A friendly identifier separate from the internal id:** customers quote `ORD-10042`, never `7`.
+
+**Status columns: text + CHECK vs Postgres ENUM.** An ENUM type is hard to change (removing or renaming a value is painful). Text with a CHECK constraint is changed by replacing one constraint. Python `StrEnum`s catch typos in code before they reach the database.
+
+**Idempotency in the database.** Each refund carries an `idempotency_key` with a unique constraint. A repeated request breaks the constraint, so the money moves once, even if two requests arrive at the same moment. A check in code ("has this been refunded?") can lose that race; the database can't. Unique columns may hold many NULLs, so charges without a key are fine.
+
+**SQLAlchemy 2.0 pieces.**
+- `Mapped[str]` means NOT NULL; `Mapped[str | None]` means the value can be empty.
+- `relationship()` adds Python shortcuts (`order.items`), not columns.
+- **Engine:** one per process, holding a pool of reusable connections. **Session:** one unit of work; `commit()` saves its changes together.
+- A naming convention gives constraints predictable names (`uq_payments_idempotency_key`), which also makes errors readable.
+
+**Repeatable seed data.**
+- Hand-written story orders for every case later steps need, with fixed order numbers that tests and evals can name.
+- Generated filler from Faker and our own `random.Random(42)`. The same seed gives the same sequence. The lockfile pins Faker's version, because its output can change between versions.
+- Dates relative to `now`, so "arriving tomorrow" stays true.
+- All rows built through one builder, so totals, charges and shipments always agree.
+- `example.com` / `example.net` emails are reserved and can never reach a real person.
+
+**Reset in one transaction.** Postgres can roll back `DROP TABLE` and `CREATE TABLE` (MySQL can't). If seeding fails halfway, the old data is untouched. `CREATE DATABASE` is the exception: it can't run inside a transaction, so it uses an AUTOCOMMIT connection to the built-in `postgres` database.
+
+**uv project.**
+- `uv init --package` creates `pyproject.toml` and a `src/` layout. With `src/`, code is only importable once installed, so tests can't accidentally pass on loose files.
+- `uv add` writes the dependency to `pyproject.toml` and the exact versions to `uv.lock`. `uv add --dev` adds tools (ruff, mypy) that the service doesn't need in production.
+- `[project.scripts]` turns `store_api.reset:main` into the command `uv run store-reset`.
+
+**localhost vs 127.0.0.1.** On Windows `localhost` tries IPv6 `::1` first. Our ports listen only on IPv4, and the driver hung there. Using `127.0.0.1` avoids the lookup (D-022).
+
+### Test yourself
+1. Why must money never be stored as a float? What do you store instead?
+2. A product's price goes up next week. Why must last month's order still show the old price, and which column makes that true?
+3. Why isn't "refunded" an order status here? Where does that fact come from?
+4. Which columns does Postgres index for you, and which do you have to index yourself?
+5. Two refund requests with the same idempotency key arrive at the same moment. What stops a double refund, and why is that safer than checking in code first?
+6. Why is the mock store in its own database rather than in tables the backend could query?
+7. Why can the store's reset drop and rebuild everything, while the backend will need Alembic migrations?
+8. Seeding fails halfway through a reset. What state is the database in, and why?
+9. Why does the seed data use a fixed random seed and dates relative to today?

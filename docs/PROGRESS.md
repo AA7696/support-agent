@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 1.1: Store data model and seed data** ⏳. Next up: the mock store's customers, products, orders, payments and shipments in their own database schema, with seed data that can be reset at any time.
+**Step 1.2: store-api endpoints** ⏳. Next up: a FastAPI service that exposes the store over HTTP (look up orders, track shipments, change an address, cancel, list payments, refund), protected by a service token.
 
 ## Planning (finished 2026-12-04)
 
@@ -31,7 +31,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 |---|---|---|---|
 | 0. Setup | 0.1 Repo and folder structure (folders, `.gitignore`, README, `.env.example`, uv chosen, first commit) | ✅ | 2026-12-05 |
 | | 0.2 Local services with Docker Compose (Postgres 17 + pgvector, Redis, ElasticMQ for SQS; volumes, health checks, `.env.example`, LF line endings) | ✅ | 2026-12-05 |
-| 1. Mock store | 1.1 Store data model and seed data | ⏳ | |
+| 1. Mock store | 1.1 Store data model and seed data (first uv project, separate `store` database, 6 tables, 12 story orders + 40 filler, `uv run store-reset`) | ✅ | 2026-12-05 |
 | | 1.2 store-api endpoints | ⏳ | |
 | | 1.3 Tests | ⏳ | |
 | 2. Backend foundation | 2.1 FastAPI app and database models | ⏳ | |

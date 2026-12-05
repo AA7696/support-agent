@@ -130,6 +130,19 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Why:** `infra/` stays pure Terraform, so local config changes never trigger the deploy pipeline (Step 9.4). Pinned images don't change underneath you. 5432, 5433 and 6379 were already in use on this machine (a Windows Postgres and codebase-qa), so both projects can run side by side. Binding to `127.0.0.1` keeps the database off the local network. Postgres 17 matches what RDS will run in Phase 9.
 - **Alternatives:** config under `infra/local/` (mixes local and cloud files); `latest` tags (unrepeatable); the default ports (clash with existing services).
 
+## D-021 The mock store's data: own database, rebuilt by a reset command
+- **Status:** Accepted, 2026-12-05 (built in Step 1.1)
+- **Decision:** store_api keeps its data in a separate `store` database on the shared Postgres server, reached through `STORE_DATABASE_URL`. Six tables (customers, products, orders, order_items, payments, shipments) are defined with SQLAlchemy 2.0. `uv run store-reset` creates the database if missing, then drops, recreates and seeds every table in one transaction. No Alembic. Money is whole paise in integers; statuses are text with CHECK constraints; refunds are `payments` rows (`kind='refund'`) with a unique `idempotency_key`; order items and orders keep the price and address from the time of purchase. Seed data is 12 hand-written story orders (ORD-10001 to ORD-10012) plus 40 Faker orders from a fixed random seed, with dates relative to today.
+- **Why:** a separate database means backend code can't query store tables even by accident: it only ever gets the store's HTTP API, as with a real outside system. The store's data is disposable test data, so "reset" is a full rebuild and migrations would add nothing (Alembic is learned on the backend in Step 2.2). Fixed story orders give tests and evals cases that never change.
+- **Alternatives:** a `store` schema inside `support_agent` (one database, but the backend's connection can see it); Alembic migrations for the store (only useful if store data had to survive schema changes); Postgres ENUM types (hard to change later); a separate `refunds` table (two tables to add up for "how much is left to refund").
+- **Note:** locally both databases share the `support` login, so the separation is by connection URL, not permissions. On AWS each service could get its own database user.
+
+## D-022 Local URLs use 127.0.0.1, not localhost
+- **Status:** Accepted, 2026-12-05 (found in Step 1.1)
+- **Decision:** every local connection URL (`.env.example`, defaults in code, ElasticMQ's queue URLs, the README) uses `127.0.0.1`.
+- **Why:** on Windows, `localhost` resolves to IPv6 `::1` first. Compose publishes the ports on IPv4 `127.0.0.1` only (D-020), and psycopg hung on `::1` instead of falling back: forever without a timeout, 5 s with one. `127.0.0.1` connects in 0.05 s.
+- **Alternatives:** also publish ports on `[::1]` (two bindings per service); set `connect_timeout` everywhere (still a delay on every connection).
+
 ---
 
 ## Open questions

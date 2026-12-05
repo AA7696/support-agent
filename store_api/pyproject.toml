@@ -1,0 +1,40 @@
+[project]
+name = "store-api"
+version = "0.1.0"
+description = "Mock online store: its own database, seed data and (from Step 1.2) an HTTP API"
+readme = "README.md"
+authors = [
+    { name = "Aachman Agarwal", email = "achmnaagarwal7696@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "faker>=40.69.0",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.1.10",
+]
+
+[project.scripts]
+# `uv run store-reset` runs store_api.reset.main()
+store-reset = "store_api.reset:main"
+
+[build-system]
+requires = ["uv_build>=0.10.0,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# Defaults plus import sorting (I), modern syntax (UP), likely bugs (B) and ruff's own (RUF)
+extend-select = ["I", "UP", "B", "RUF"]
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "ruff>=0.17.6",
+]
