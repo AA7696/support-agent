@@ -156,6 +156,17 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Why:** agents need machine-readable outcomes to explain to customers. Networks drop responses, so money actions must be safe to retry, as with Stripe's idempotency keys. Policy belongs to the support system (Phase 6), the way a bank doesn't decide a shop's refund rules. Separate shipments and payments endpoints let each worker agent get only the tools it needs (D-002). Rules without HTTP can be tested directly.
 - **Alternatives:** 400 or 422 for state conflicts (blurs "fix your request" and "the order can't do that"); refunds without keys, checking "already refunded?" in code (loses races); a request-hash column skipped in favour of comparing amounts (can't tell "refund everything" from an explicit amount); approval limits inside the store (policy hidden in the wrong system); cancel without an automatic refund (an extra step every agent must remember).
 
+## D-024 Testing against a real Postgres database
+- **Status:** Accepted, 2026-12-05 (built in Step 1.3)
+- **Decision:** pytest tests run against a real Postgres database, `store_test`, next to the dev `store` database. It is created and seeded once per run with a fixed `FIXED_NOW`.
+  - **Isolation:** each test runs in an outer transaction that is rolled back afterwards. `join_transaction_mode="create_savepoint"` turns the services' commits into savepoints.
+  - **Race tests:** they need real concurrent commits, so they use independent sessions in threads released together by a `threading.Barrier`, and re-seed afterwards.
+  - **API tests:** go through `create_app()` + `TestClient`, with `get_session` replaced via `dependency_overrides`.
+  - **Coverage:** `pytest-cov` with branch coverage on every run.
+  - **Safety guard:** the tests refuse any database whose name doesn't end in `_test`.
+- **Why:** the most important rules live in Postgres itself (unique idempotency key, CHECK constraints, row locks). A mock or SQLite would pass while production failed. Rollback isolation keeps the suite fast (96 tests in about 8 s) and order-independent. The race tests are the only proof the locking works; deleting the row lock makes two of them fail.
+- **Alternatives:** mocking the database (fast, doesn't test the rules that matter); SQLite in memory (different locking and constraint behaviour); re-seeding before every test (simpler, several times slower); Testcontainers starting a fresh Postgres per run (cleanest isolation, slower, and Docker Compose already gives us Postgres).
+
 ---
 
 ## Open questions

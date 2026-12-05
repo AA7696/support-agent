@@ -317,3 +317,46 @@ Every error carries a stable machine-readable `code` (for program logic) and a `
 7. Why does an unknown email return an empty list rather than 404?
 8. Why doesn't the store enforce the ₹2,000 approval limit?
 9. What is the N+1 query problem, and how does `selectinload` avoid it?
+
+---
+
+## Step 1.3: store-api tests
+
+**What was built:** 96 automated tests that prove every store endpoint and rule works, including refunds sent at the same moment. One command (`uv run pytest`) runs them in about 8 seconds against a real test database.
+
+**Why tests before agents.** From Phase 3 on, agents trust whatever the store says. A wrong refund amount would be repeated confidently to customers, and the agent would hide where the bug came from. Tests also make later changes safe: one command shows whether anything broke. Manual checks prove something once; tests prove it every time.
+
+**Test shape: Arrange, Act, Assert.** Set up, do one thing, check the result. One behaviour per test, with a name that says what it proves (`test_cannot_refund_more_than_is_left`), so a failure explains itself.
+
+**pytest fixtures.** Reusable setup that a test asks for by naming it as a parameter. A fixture can `yield` a value and run cleanup afterwards, even when the test fails.
+- **Scope:** `session` runs once per test run (create the test database); `function` runs once per test (a clean session).
+- `conftest.py` holds fixtures shared by every test file.
+- `monkeypatch` temporarily changes a setting or attribute and restores it after the test.
+- `caplog` captures log output so a test can check what was logged.
+
+**`@pytest.mark.parametrize`.** One test function, many inputs: "address is locked" runs once for each of 4 order states. A new case is one more row.
+
+**Real database, not mocks.** Unique constraints, CHECK rules and row locks only exist in Postgres. A mock or SQLite would pass while production broke. The test database is separate (`store_test`), so dev data is never touched, and a guard refuses any database not named `*_test`.
+
+**Isolation by rollback.** Each test runs inside one outer transaction that is undone at the end. The services call `commit()`, but with `join_transaction_mode="create_savepoint"` those commits only release savepoints inside the outer transaction. Every test starts from the same seed data, in any order, fast.
+
+**Testing races.** Threads, each with its own connection, wait at a `threading.Barrier` and are released at the same instant. Then the test counts the rows in the database. These tests need real commits, so they re-seed afterwards.
+
+**Dependency injection makes testing possible.** Because routes get their session from `Depends(get_session)`, tests swap in their own with `app.dependency_overrides`. Because the app is built by `create_app()`, each test can build a fresh one. These seams were designed in Step 1.2 with this step in mind.
+
+**Fixed time.** Seed dates come from `FIXED_NOW`, so tests assert exact values (`"2026-01-16"`) instead of "roughly tomorrow". Code that reads the clock directly is hard to test; passing `now` in fixes that.
+
+**Coverage.** It shows which lines (and, with `branch = true`, which `if` branches) no test ran. It reveals gaps, but 100% doesn't prove correctness: a line can run without its result being checked.
+
+**Do the tests catch bugs?** Break the code on purpose and see whether a test fails (the idea behind *mutation testing*). Removing the row lock failed 2 race tests. Allowing 1 paisa too much failed the limit test. Allowing address changes after shipping failed 4 tests. Removing the lock did *not* break the identical-retries test, because the unique key caught those on its own: two layers of defence, each tested.
+
+### Test yourself
+1. Why test against a real Postgres database instead of mocking the database?
+2. How does every test start from the same seed data even though the services call `commit()`?
+3. Why can't the race tests use the rolled-back session, and what do they do instead?
+4. What does a `threading.Barrier` add to a race test?
+5. What does `app.dependency_overrides` let a test do, and what design choice made it possible?
+6. Why do the seed dates use a fixed `FIXED_NOW` in tests?
+7. Coverage says 100%. Does that mean the code is correct? Why not?
+8. How can you check that a test suite actually catches bugs?
+9. Removing the row lock didn't fail the identical-retries test. Why not, and is that a problem?

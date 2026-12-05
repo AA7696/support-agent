@@ -7,8 +7,9 @@ support backend never reads its tables, only its HTTP API.
 uv sync               # install dependencies from uv.lock
 uv run store-reset    # create the store database if needed, rebuild the tables, load seed data
 uv run store-api      # start the HTTP API on http://127.0.0.1:8001 (docs at /docs)
-uv run ruff check src && uv run ruff format src   # lint and format
-uv run mypy src       # type-check (strict)
+uv run pytest         # tests + coverage (uses a separate store_test database)
+uv run ruff check src tests && uv run ruff format src tests   # lint and format
+uv run mypy src tests # type-check (strict)
 ```
 
 Needs Postgres from the repo's Docker Compose (`docker compose up -d`). The connection comes from
@@ -67,3 +68,16 @@ random seed, so every reset gives the same store. Only dates move, relative to t
 | ORD-10012 | Cash on delivery, not shipped: nothing paid yet |
 
 Two customers are both named Priya Nair (ORD-10009 and ORD-10010), to test identity checks.
+
+## Tests
+
+`uv run pytest` runs every test against a real Postgres database, `store_test`, created and
+seeded automatically next to the dev `store` database (which the tests never touch). Postgres
+must be running (`docker compose up -d`).
+
+- Each test runs inside a transaction that is rolled back afterwards, so every test starts from
+  the seed data. Seed dates come from a fixed `FIXED_NOW` (2026-01-15 12:00 UTC), so tests can
+  assert exact dates.
+- `tests/test_races.py` fires simultaneous requests from several threads, each with its own
+  connection, to prove refunds and cancels can't double-pay. These tests really commit and
+  re-seed the test database afterwards.
