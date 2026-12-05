@@ -23,7 +23,26 @@ Built with LangGraph, FastAPI, Postgres + pgvector, Redis, SQS and Next.js, and 
 | `web/` | Next.js store page, chat widget and staff dashboard |
 | `evals/` | Test conversations and evaluation scripts |
 | `infra/` | Terraform for AWS |
+| `docker/` | Config files mounted into local Docker Compose services |
 | `docs/` | Progress, learning notes and architectural decisions |
+
+## Local development
+
+Postgres (with pgvector), Redis and a local SQS stand-in (ElasticMQ) run in Docker Compose:
+
+```bash
+cp .env.example .env          # connection settings; the defaults work as they are
+docker compose up -d --wait   # start all three and wait until they are healthy
+docker compose ps             # status
+docker compose down           # stop; data is kept in named volumes
+docker compose down -v        # stop and delete all local data
+```
+
+| Service | From your machine | From another Compose service |
+|---|---|---|
+| Postgres | `localhost:5434` | `postgres:5432` |
+| Redis | `localhost:6380` | `redis:6379` |
+| SQS (ElasticMQ) | `http://localhost:9324` | `http://sqs:9324` |
 
 ## Project docs
 

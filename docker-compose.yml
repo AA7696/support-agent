@@ -1,0 +1,60 @@
+# Local services for development: Postgres + pgvector, Redis and an SQS stand-in.
+# Start: docker compose up -d   Stop: docker compose down   (down -v also deletes the data)
+# Host ports avoid ones already used on this machine (5432, 5433, 6379).
+name: support-agent
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-support}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-support}
+      POSTGRES_DB: ${POSTGRES_DB:-support_agent}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # $$ stops Compose from substituting, so the shell inside the container expands it
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    # Append-only file: every write is logged to disk, so data survives restarts
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  sqs:
+    image: softwaremill/elasticmq-native:1.7.1
+    ports:
+      - "127.0.0.1:${SQS_PORT:-9324}:9324"   # SQS API
+      - "127.0.0.1:${SQS_STATS_PORT:-9325}:9325"   # queue statistics
+    volumes:
+      - ./docker/elasticmq.conf:/opt/elasticmq.conf:ro
+      - sqsdata:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9324/?Action=ListQueues"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  sqsdata:

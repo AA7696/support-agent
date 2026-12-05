@@ -1,1 +1,24 @@
+# Line endings: store and check out text files with LF, even on Windows where
+# core.autocrlf=true would turn them into CRLF. Linux containers break on CRLF
+# (shell scripts fail with "/bin/sh^M: bad interpreter", config files misparse).
+* text=auto eol=lf
+
+# Windows-only scripts need CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# Binary files: never touch line endings or try to diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.pdf  binary
+*.zip  binary
+*.gz   binary
+*.woff binary
+*.woff2 binary
+
+# graphify knowledge graph: custom merge driver
 graphify-out/graph.json merge=graphify

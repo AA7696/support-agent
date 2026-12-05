@@ -159,3 +159,51 @@ token / widget key → tenant_id → api context → (DB filter, job message) �
 3. Why must Terraform state files never be committed to git, and where do they live instead?
 4. What is the difference between `pyproject.toml` and `uv.lock`? Which one do you edit by hand?
 5. You accidentally committed `.env` with your OpenAI key and then deleted it in the next commit. Are you safe? What do you do?
+
+---
+
+## Step 0.2: Local services with Docker Compose
+
+**What was built:** one command (`docker compose up -d`) starts local copies of the database (Postgres + pgvector), the live-updates board (Redis) and the job queue (ElasticMQ playing SQS). They keep their data between restarts.
+
+**Containers vs virtual machines.** A VM runs a whole guest operating system on virtual hardware. A container is an isolated process that shares the host's kernel, so it starts in about a second and uses little memory. On Windows, Docker Desktop runs one small Linux VM (WSL2) and every Linux container shares its kernel.
+
+**Compose.** One file declares several containers. Every service gets a DNS name on a shared network, so there are two addresses for each service:
+
+| | From your laptop | From another container |
+|---|---|---|
+| Postgres | `localhost:5434` (the host port) | `postgres:5432` (service name, container port) |
+
+`ports: "127.0.0.1:5434:5432"` reads host-IP : host-port : container-port. Binding to `127.0.0.1` means only this machine can connect.
+
+**Volumes.** A container's own filesystem is thrown away with the container.
+- **Named volume** (`pgdata:/var/lib/postgresql/data`): storage Docker manages. Survives `down`; only `down -v` deletes it. Use for database data.
+- **Bind mount** (`./docker/elasticmq.conf:/opt/elasticmq.conf:ro`): a file or folder from your machine. Use for config you edit. `:ro` means read-only inside the container.
+
+**Health checks.** "Running" only means the process started. "Healthy" means a test command succeeds: `pg_isready`, `redis-cli ping`, an HTTP call to ElasticMQ. Later, `depends_on: condition: service_healthy` makes `api` wait for a ready database. In Compose, `$$VAR` passes a literal `$VAR` to the container's shell instead of filling it in from your machine.
+
+**Each service's persistence is different.**
+- Postgres writes to its data directory by design.
+- Redis is in-memory; `--appendonly yes` logs every write to a file so it can rebuild after a restart.
+- ElasticMQ is in-memory by default; `messages-storage` saves messages to a small H2 database on the volume.
+
+**Local stand-ins for cloud services.** Code talks to SQS through an endpoint URL. Locally `SQS_ENDPOINT_URL=http://localhost:9324` points at ElasticMQ; on AWS it is empty and the SDK uses real SQS. Same code, different setting. ElasticMQ copies the API, not every edge case, so real SQS still gets tested on AWS.
+
+**SQS terms met here.**
+- **Visibility timeout** (300 s): a received message is hidden from other workers while one works on it. If the worker doesn't delete it in time, it reappears and is retried.
+- **Long polling** (20 s): a receive waits for a message to arrive instead of returning empty straight away. Fewer wasted calls.
+- **Dead-letter queue** (after 3 receives): a message that keeps failing is moved aside instead of being retried forever.
+
+**Line endings.** Windows ends lines with CRLF (`\r\n`), Linux with LF (`\n`). With `core.autocrlf=true`, Git on Windows turns LF into CRLF on checkout. A shell script with CRLF fails in Linux with `/bin/sh^M: bad interpreter`. `.gitattributes` with `* text=auto eol=lf` overrides that for this repo. `git add --renormalize .` re-applies the rules to files already in git.
+
+**Pin image versions.** `redis:latest` can change underneath you; `redis:7.4-alpine` can't jump to a new major version. Postgres 18 images also moved the data directory to `/var/lib/postgresql`, a common trap when bumping versions.
+
+### Test yourself
+1. Why does a container start faster than a virtual machine?
+2. The worker runs in Compose and connects to `localhost:5434`. Why does it fail, and what is the right address?
+3. What is the difference between `docker compose down` and `docker compose down -v`?
+4. A service shows "Up" but the API can't connect to it. What does a health check add?
+5. A worker crashes halfway through a job. What happens to the SQS message, and what does the visibility timeout control?
+6. Why use a dead-letter queue instead of retrying a failing job forever?
+7. Why does a shell script written on Windows fail inside a Linux container, and how does `.gitattributes` prevent it?
+8. Why point code at SQS through an endpoint setting rather than hard-coding a URL?

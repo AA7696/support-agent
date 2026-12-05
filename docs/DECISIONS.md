@@ -117,6 +117,19 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** single-tenant now, retrofit later (simplest today, expensive later); fully multi-tenant from the start (tenant sign-up and switching, more scope before the agents work); schema per tenant or database per tenant (stronger isolation, heavier migrations and cost).
 - **Model chosen:** shared tables with `tenant_id`, the usual model for software sold as a service.
 
+## D-019 ElasticMQ as the local SQS stand-in
+- **Status:** Accepted, 2026-12-05 (built in Step 0.2)
+- **Decision:** locally, `softwaremill/elasticmq-native` plays SQS in Docker Compose. Its config (`docker/elasticmq.conf`) creates `agent-runs` (300 s visibility timeout, 20 s long polling) and the dead-letter queue `agent-runs-dlq` (after 3 receives), uses SQS's strict limits, and saves queues and messages to a volume. Code reaches it only through `SQS_ENDPOINT_URL`; on AWS that setting is empty and the same code talks to real SQS.
+- **Why:** it does only SQS, starts in under a second, needs no account, and declares queues and the dead-letter queue in one file.
+- **Alternatives:** LocalStack (emulates many AWS services, heavier, newer releases need a sign-in token); a real SQS queue in a dev AWS account (exact behaviour, but needs internet and credentials for every local run).
+- **Trade-off accepted:** ElasticMQ copies the SQS API, not every edge case. Real SQS is tested in Phase 9, where Terraform defines the same queues.
+
+## D-020 Local services layout
+- **Status:** Accepted, 2026-12-05 (built in Step 0.2)
+- **Decision:** `docker-compose.yml` at the repo root; config files mounted into Compose services live in `docker/`, not `infra/`. Images are pinned (`pgvector/pgvector:0.8.7-pg17`, `redis:7.4-alpine`, `elasticmq-native:1.7.1`). Host ports are 5434 (Postgres), 6380 (Redis), 9324/9325 (ElasticMQ), bound to `127.0.0.1` only. Data lives in named volumes. `.gitattributes` forces LF line endings.
+- **Why:** `infra/` stays pure Terraform, so local config changes never trigger the deploy pipeline (Step 9.4). Pinned images don't change underneath you. 5432, 5433 and 6379 were already in use on this machine (a Windows Postgres and codebase-qa), so both projects can run side by side. Binding to `127.0.0.1` keeps the database off the local network. Postgres 17 matches what RDS will run in Phase 9.
+- **Alternatives:** config under `infra/local/` (mixes local and cloud files); `latest` tags (unrepeatable); the default ports (clash with existing services).
+
 ---
 
 ## Open questions

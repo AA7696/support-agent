@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 0.2: Local services with Docker Compose** ⏳. Next up: Postgres + pgvector, Redis and a local SQS stand-in running on this machine.
+**Step 1.1: Store data model and seed data** ⏳. Next up: the mock store's customers, products, orders, payments and shipments in their own database schema, with seed data that can be reset at any time.
 
 ## Planning (finished 2026-12-04)
 
@@ -30,7 +30,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | Phase | Step | Status | Date done |
 |---|---|---|---|
 | 0. Setup | 0.1 Repo and folder structure (folders, `.gitignore`, README, `.env.example`, uv chosen, first commit) | ✅ | 2026-12-05 |
-| | 0.2 Local services with Docker Compose (Postgres, Redis, local SQS) | ⏳ | |
+| | 0.2 Local services with Docker Compose (Postgres 17 + pgvector, Redis, ElasticMQ for SQS; volumes, health checks, `.env.example`, LF line endings) | ✅ | 2026-12-05 |
 | 1. Mock store | 1.1 Store data model and seed data | ⏳ | |
 | | 1.2 store-api endpoints | ⏳ | |
 | | 1.3 Tests | ⏳ | |
