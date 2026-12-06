@@ -9,7 +9,7 @@ uv run alembic upgrade head   # create / update the database schema (run after e
 uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
 uv run support-worker    # worker process (a startup check until Step 5.1)
-uv run support-agent-ask "Where is ORD-10002?"   # the hand-written agent (needs OPENAI_API_KEY)
+uv run support-agent-ask "Where is ORD-10002?"   # the hand-written agent (needs OPENAI_API_KEY, store-api running)
 uv run support-agent-ask "Where is ORD-10002?" --engine graph  # the LangGraph version
 uv run support-agent-ask --show-graph   # print the agent graph as Mermaid (no key needed)
 uv run pytest            # tests + coverage (uses a separate support_agent_test database)
@@ -29,7 +29,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
-| `support_agent/agents/` | Step 3.1: an agent loop written by hand (`hand_loop.py`), two fake tools, the ask command. Step 3.2: the same agent as a LangGraph graph (`graph_agent.py`) |
+| `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). The ask command |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |
@@ -78,14 +78,30 @@ Errors everywhere use `{"error": {"code": ..., "message": ...}}` (`not_authentic
 the tools on offer; if it asks for tools, run them and send the results back; repeat until
 it answers with text, or stop after `AGENT_MAX_STEPS` calls and hand over to a person.
 
-- Tools (`demo_tools.py`): `lookup_order` and `search_policy`, each a strict JSON schema
-  (what the model sees) plus a pydantic check (what our code trusts). They read five fake
-  story orders; Step 3.3 swaps in real store-api calls.
+- Tools: each a strict JSON schema (what the model sees) plus a pydantic check (what our
+  code trusts). Since Step 3.3 they read the real store (below).
 - Unknown tools, bad arguments and crashing tools become JSON errors the model reads, not
   exceptions. Crash details go to the log only.
 - `store=False`: OpenAI keeps no copy of the conversation; we send the history each time.
 - Tests use a scripted fake model (no network, no cost). One `live` test calls the real
   API; plain `uv run pytest` leaves it out, `uv run pytest -m live --no-cov` runs it.
+
+## Tools over store-api (Step 3.3)
+
+The agent reads the real store over HTTP, never by importing `store_api` (D-023).
+
+- `store_client.py`: `StoreClient` with the bearer token, timeouts of 3 s to connect and
+  10 s overall, and one retry when the connection fails. A 404 raises `OrderNotFound`;
+  anything else (down, slow, bad token, 5xx) raises `StoreUnavailable` and is logged.
+  `resolve_secret("STORE_API_TOKEN")` turns the tenant's token reference into the token
+  (the environment first, then the repo's `.env`).
+- `store_tools.py`: `lookup_order`, `track_shipment`, `get_payments` (read-only; refunds
+  wait for Phase 6), plus `search_policy` from `tools.py`. Replies are reshaped for the
+  model: rupees, Indian dates, no email or street address. An unavailable store becomes a
+  failed tool run with a safe message.
+- Offline tests use a fake store-api (`tests/fake_store.py`, `httpx2.MockTransport`).
+  With store-api running (`uv run store-reset && uv run store-api` in `store_api/`):
+  `uv run pytest -m store --no-cov` checks the real contract, `-m live` also asks the model.
 
 ## The same agent in LangGraph (Step 3.2)
 

@@ -1,12 +1,13 @@
-"""The hand-written agent loop (Step 3.1), driven by a scripted fake model: free, offline,
-and the same every run. One optional test talks to the real OpenAI API."""
+"""The hand-written agent loop (Step 3.1), driven by a scripted fake model and a fake
+store-api: free, offline and the same every run. One optional test talks to the real
+OpenAI API and the running store-api."""
 
 import dataclasses
 import io
 import itertools
 import json
 import logging
-from datetime import date, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,13 +17,7 @@ from openai import APIConnectionError
 from openai.types.responses import Response
 from pydantic import SecretStr
 
-from support_agent.agents import ask_cli, demo_tools
-from support_agent.agents.demo_tools import (
-    LookupOrderArgs,
-    PolicyTopic,
-    SearchPolicyArgs,
-    make_tools,
-)
+from support_agent.agents import ask_cli, store_tools
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
     AgentResult,
@@ -32,11 +27,12 @@ from support_agent.agents.hand_loop import (
     ToolRequest,
     run_agent,
 )
+from support_agent.agents.store_client import SecretNotFound
+from support_agent.agents.tools import POLICIES, SEARCH_POLICY, PolicyTopic, SearchPolicyArgs, Tool
 from support_agent.config import settings
+from tests.fake_store import TODAY, fake_tools
 
 pytestmark = pytest.mark.anyio
-
-TODAY = date(2026, 12, 6)
 
 
 # --- A fake model that plays back a script ------------------------------------------
@@ -87,9 +83,14 @@ def tool_outputs(history: list[Any]) -> dict[str, dict[str, Any]]:
 
 
 async def run(
-    model: ScriptedModel, question: str = "Where is ORD-10002?", max_steps: int = 6
+    model: ScriptedModel,
+    question: str = "Where is ORD-10002?",
+    max_steps: int = 6,
+    tools: dict[str, Tool] | None = None,
 ) -> AgentResult:
-    return await run_agent(question, model=model, max_steps=max_steps, today=TODAY)
+    return await run_agent(
+        question, model=model, tools=tools or fake_tools(), max_steps=max_steps, today=TODAY
+    )
 
 
 # --- The loop ---------------------------------------------------------------------------
@@ -103,17 +104,18 @@ async def test_answer_without_tools_stops_after_one_call() -> None:
     assert model.calls[0]["history"] == [{"role": "user", "content": "Hi!"}]
 
 
-async def test_every_call_offers_both_tools_and_todays_date() -> None:
+async def test_every_call_offers_the_tools_and_todays_date() -> None:
     model = ScriptedModel(answer("Hi"))
     await run(model)
     call = model.calls[0]
-    assert [t["name"] for t in call["tools"]] == ["lookup_order", "search_policy"]
+    names = [t["name"] for t in call["tools"]]
+    assert names == ["lookup_order", "track_shipment", "get_payments", "search_policy"]
     assert "Today is 2026-12-06" in call["instructions"]
 
 
 async def test_tool_result_goes_back_to_the_model() -> None:
     model = ScriptedModel(
-        wants(("lookup_order", {"order_number": "ORD-10002"})),
+        wants(("track_shipment", {"order_number": "ORD-10002"})),
         answer("It arrives tomorrow."),
     )
     result = await run(model)
@@ -126,23 +128,24 @@ async def test_tool_result_goes_back_to_the_model() -> None:
     assert second[1]["type"] == "function_call"
     output = tool_outputs(second)["call_1"]
     assert output["order_number"] == "ORD-10002"
-    assert output["shipment"]["estimated"] == (TODAY + timedelta(days=1)).isoformat()
+    assert output["shipments"][0]["estimated_delivery"] == (TODAY + timedelta(days=1)).isoformat()
 
 
 async def test_two_tools_in_one_turn_both_run_in_order() -> None:
     model = ScriptedModel(
         wants(
-            ("lookup_order", {"order_number": "ord-10001"}),  # lower case is fine
+            ("track_shipment", {"order_number": "ord-10001"}),  # lower case is fine
             ("search_policy", {"topic": "returns"}),
         ),
         answer("Delivered 8 days ago; you have 22 days left to return it."),
     )
     result = await run(model, "Can I return ORD-10001?")
     (step, _) = result.steps
-    assert [r.name for r in step.tool_runs] == ["lookup_order", "search_policy"]
+    assert [r.name for r in step.tool_runs] == ["track_shipment", "search_policy"]
     assert all(r.ok for r in step.tool_runs)
     outputs = tool_outputs(model.calls[1]["history"])
-    assert outputs["call_1"]["shipment"]["delivered_on"] == (TODAY - timedelta(days=8)).isoformat()
+    delivered_on = outputs["call_1"]["shipments"][0]["delivered_on"]
+    assert delivered_on == (TODAY - timedelta(days=8)).isoformat()
     assert "30 days of delivery" in outputs["call_2"]["policy"]
 
 
@@ -164,6 +167,8 @@ async def test_unknown_order_is_a_normal_result_for_the_model() -> None:
         ("lookup_order", '{"order": "ORD-10002"}', "invalid_arguments"),  # wrong field name
         ("search_policy", '{"topic": "warranty"}', "invalid_arguments"),  # not in the enum
         ("lookup_order", '{"order_number": ""}', "invalid_arguments"),
+        # The number goes into a URL path: nothing that could reach another endpoint.
+        ("lookup_order", '{"order_number": "../orders?email=x"}', "invalid_arguments"),
     ],
 )
 async def test_bad_requests_go_back_as_errors_and_the_loop_continues(
@@ -181,16 +186,16 @@ async def test_bad_requests_go_back_as_errors_and_the_loop_continues(
 async def test_unknown_tool_error_lists_the_real_tools() -> None:
     model = ScriptedModel(wants(("refund", "{}")), answer("ok"))
     result = await run(model)
-    assert "['lookup_order', 'search_policy']" in result.steps[0].tool_runs[0].output
+    expected = "['get_payments', 'lookup_order', 'search_policy', 'track_shipment']"
+    assert expected in result.steps[0].tool_runs[0].output
 
 
 async def test_a_crashing_tool_is_reported_without_internal_details(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(demo_tools, "demo_orders", lambda today: _Exploding())
     model = ScriptedModel(wants(("lookup_order", {"order_number": "ORD-10002"})), answer("Sorry"))
     with caplog.at_level(logging.ERROR):
-        result = await run(model)
+        result = await run(model, tools=fake_tools(exploding))
     run_ = result.steps[0].tool_runs[0]
     assert not run_.ok
     assert json.loads(run_.output) == {"error": "tool_failed", "message": "The tool failed"}
@@ -198,11 +203,9 @@ async def test_a_crashing_tool_is_reported_without_internal_details(
     assert "hunter2" in caplog.text  # but it is in our logs
 
 
-class _Exploding(dict[str, Any]):
-    """Order data whose lookup blows up, like a tool whose database is down."""
-
-    def __contains__(self, key: object) -> bool:
-        raise RuntimeError("database password is hunter2")
+def exploding(request: Any) -> Any:
+    """A bug inside a tool (here: in the HTTP layer), with a secret in its message."""
+    raise RuntimeError("database password is hunter2")
 
 
 async def test_step_limit_stops_a_model_that_never_finishes() -> None:
@@ -227,8 +230,8 @@ async def test_tokens_are_added_up_across_steps() -> None:
 # --- The tools --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tool", make_tools(TODAY).values(), ids=lambda t: t.name)
-def test_schemas_follow_strict_mode_rules_and_match_the_checks(tool: demo_tools.Tool) -> None:
+@pytest.mark.parametrize("tool", fake_tools().values(), ids=lambda t: t.name)
+def test_schemas_follow_strict_mode_rules_and_match_the_checks(tool: Tool) -> None:
     parameters = tool.schema["parameters"]
     assert tool.schema["strict"] is True
     assert parameters["additionalProperties"] is False
@@ -238,21 +241,10 @@ def test_schemas_follow_strict_mode_rules_and_match_the_checks(tool: demo_tools.
     assert set(parameters["properties"]) == set(tool.args_model.model_fields)
 
 
-def test_policy_enum_matches_the_policies() -> None:
-    assert set(demo_tools.POLICIES) == set(PolicyTopic)
-    assert (
-        make_tools(TODAY)["search_policy"]
-        .run(SearchPolicyArgs(topic=PolicyTopic.REFUNDS))["policy"]
-        .startswith("Refunds go back")
-    )
-
-
-def test_lookup_order_returns_the_story_orders() -> None:
-    lookup = make_tools(TODAY)["lookup_order"]
-    assert lookup.run(LookupOrderArgs(order_number="ORD-10009"))["shipment"]["status"] == "lost"
-    assert set(demo_tools.demo_orders(TODAY)) == {
-        "ORD-10001", "ORD-10002", "ORD-10004", "ORD-10006", "ORD-10009",
-    }  # fmt: skip
+async def test_policy_enum_matches_the_policies() -> None:
+    assert set(POLICIES) == set(PolicyTopic)
+    result = await SEARCH_POLICY.run(SearchPolicyArgs(topic=PolicyTopic.REFUNDS))
+    assert result["policy"].startswith("Refunds go back")
 
 
 # --- The real model adapter, with a fake client -------------------------------------------
@@ -310,7 +302,7 @@ async def test_openai_model_turns_a_response_into_a_turn() -> None:
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
     model = OpenAIModel(client, "some-model")  # type: ignore[arg-type]
     history = [{"role": "user", "content": "Where is ORD-10002?"}]
-    tools = [demo_tools.LOOKUP_ORDER_SCHEMA]
+    tools = [store_tools.LOOKUP_ORDER_SCHEMA]
     turn = await model.respond(instructions="be nice", history=history, tools=tools)
 
     assert turn.text == "Let me check."
@@ -336,7 +328,7 @@ async def test_command_prints_each_step_and_the_answer() -> None:
         answer("Your lamp arrives tomorrow."),
     )
     out = io.StringIO()
-    await ask_cli.ask(ask_cli.parse_args(["Where is ORD-10002?"]), model, out)
+    await ask_cli.ask(ask_cli.parse_args(["Where is ORD-10002?"]), model, fake_tools(), out)
     text = out.getvalue()
     assert "── step 1 (100 in / 10 out tokens)" in text
     assert "says: Let me check that for you." in text
@@ -357,22 +349,43 @@ def test_command_needs_an_api_key(
 def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
-    async def fake_ask(args: Any, model: OpenAIModel, out: Any) -> None:
-        seen.update(question=args.question, model=model.model, steps=args.max_steps)
+    async def fake_ask(args: Any, model: OpenAIModel, tools: Any, out: Any) -> None:
+        seen.update(
+            question=args.question, model=model.model, steps=args.max_steps, tools=sorted(tools)
+        )
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
+    monkeypatch.setattr(ask_cli, "resolve_secret", lambda ref: "store-token")
     monkeypatch.setattr(ask_cli, "ask", fake_ask)
     assert ask_cli.main(["Hi", "--model", "m", "--max-steps", "3"]) == 0
-    assert seen == {"question": "Hi", "model": "m", "steps": 3}
+    assert seen == {
+        "question": "Hi",
+        "model": "m",
+        "steps": 3,
+        "tools": ["get_payments", "lookup_order", "search_policy", "track_shipment"],
+    }
+
+
+def test_command_needs_the_store_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def missing(ref: str) -> str:
+        raise SecretNotFound(f"secret {ref!r} is not set")
+
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
+    monkeypatch.setattr(ask_cli, "resolve_secret", missing)
+    assert ask_cli.main(["Hi"]) == 1
+    assert "STORE_API_TOKEN" in capsys.readouterr().err
 
 
 def test_command_reports_api_errors_in_one_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def refused(args: Any, model: Any, out: Any) -> None:
+    async def refused(args: Any, model: Any, tools: Any, out: Any) -> None:
         raise APIConnectionError(request=httpx2.Request("POST", "https://api.openai.com"))
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
+    monkeypatch.setattr(ask_cli, "resolve_secret", lambda ref: "store-token")
     monkeypatch.setattr(ask_cli, "ask", refused)
     assert ask_cli.main(["Hi"]) == 1
     assert capsys.readouterr().err.startswith("error: OpenAI refused the request")
@@ -384,21 +397,21 @@ def test_one_model_call_is_singular() -> None:
     assert "· 1 model call ·" in out.getvalue()
 
 
-# --- The real thing (only with OPENAI_API_KEY) --------------------------------------------
+# --- The real thing (only with OPENAI_API_KEY and store-api running) ----------------------
 
 
 @pytest.mark.live
-async def test_live_agent_looks_up_the_order() -> None:
-    if settings.openai_api_key is None:
-        pytest.skip("OPENAI_API_KEY not set")
+async def test_live_agent_looks_up_the_order(live_tools: dict[str, Tool]) -> None:
     from openai import AsyncOpenAI
 
+    assert settings.openai_api_key is not None  # checked by the live_tools fixture
     client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
     result = await run_agent(
         "Where is my order ORD-10002?",
         model=OpenAIModel(client, settings.openai_model),
+        tools=live_tools,
         max_steps=settings.agent_max_steps,
     )
     assert result.stop_reason == "answered"
     calls = [r for s in result.steps for r in s.tool_runs]
-    assert any(r.name == "lookup_order" and "10002" in r.arguments for r in calls)
+    assert any("10002" in r.arguments and r.ok for r in calls)

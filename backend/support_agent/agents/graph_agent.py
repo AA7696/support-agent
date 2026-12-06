@@ -23,7 +23,6 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from support_agent.agents.demo_tools import make_tools
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
     INSTRUCTIONS,
@@ -34,6 +33,7 @@ from support_agent.agents.hand_loop import (
     StopReason,
     run_tool,
 )
+from support_agent.agents.tools import Tool
 
 
 class AgentState(TypedDict):
@@ -49,9 +49,10 @@ class AgentState(TypedDict):
     stop_reason: StopReason | None  # set by the node that ends the run
 
 
-def build_graph(model: Model, *, max_steps: int, today: date) -> CompiledStateGraph[Any]:
+def build_graph(
+    model: Model, *, tools: dict[str, Tool], max_steps: int, today: date
+) -> CompiledStateGraph[Any]:
     """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly."""
-    tools = make_tools(today)
     tool_schemas = [t.schema for t in tools.values()]
     instructions = INSTRUCTIONS.format(today=today.isoformat())
 
@@ -75,12 +76,12 @@ def build_graph(model: Model, *, max_steps: int, today: date) -> CompiledStateGr
             }
         return update
 
-    def tools_node(state: AgentState) -> dict[str, Any]:
+    async def tools_node(state: AgentState) -> dict[str, Any]:
         """Run every tool the model asked for and add the results to the history. Out of
         steps afterwards: end with the hand-over reply, as the hand-written loop does."""
         turn = state["last_turn"]
         assert turn is not None  # the agent node always runs first
-        runs = [run_tool(tools, request) for request in turn.tool_requests]
+        runs = [await run_tool(tools, request) for request in turn.tool_requests]
         outputs = [
             {"type": "function_call_output", "call_id": request.call_id, "output": run.output}
             for request, run in zip(turn.tool_requests, runs, strict=True)
@@ -113,12 +114,13 @@ async def run_agent_graph(
     question: str,
     *,
     model: Model,
+    tools: dict[str, Tool],
     max_steps: int,
     today: date | None = None,
 ) -> AgentResult:
     """Answer one customer message through the graph. Same signature and result as
     hand_loop.run_agent(), so callers can't tell the two engines apart."""
-    graph = build_graph(model, max_steps=max_steps, today=today or date.today())
+    graph = build_graph(model, tools=tools, max_steps=max_steps, today=today or date.today())
     initial: AgentState = {
         "messages": [{"role": "user", "content": question}],
         "steps": [],
@@ -143,5 +145,5 @@ class _UnusedModel:
 
 def draw_graph() -> str:
     """The graph as a Mermaid diagram (paste it into https://mermaid.live)."""
-    graph = build_graph(_UnusedModel(), max_steps=1, today=date.today())
+    graph = build_graph(_UnusedModel(), tools={}, max_steps=1, today=date.today())
     return graph.get_graph().draw_mermaid()

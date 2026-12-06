@@ -573,3 +573,49 @@ A real run: "Where is ORD-10002, and can I return ORD-10001?" took two model cal
 6. Why is the backstop `2 * max_steps + 2` and not `max_steps`?
 7. Where in this graph would a "pause for human approval" go, and why couldn't the Step 3.1 loop do it?
 8. How do the tests prove the graph behaves the same as the loop?
+
+## Step 3.3: Tools that call store-api
+
+**What was built:** the agent's tools now read the real store over HTTP: `lookup_order`, `track_shipment`, `get_payments`, plus the local `search_policy`. Both engines use them unchanged, because tools are passed in.
+
+**The store is someone else's system.** The backend knows store-api only through its HTTP contract, never by importing its code: that keeps auth real, deployments separate, and tests honest (a fake *of the contract*, not of the internals).
+
+**Every network outcome needs a plan.**
+
+| What happened | Tool result | Log |
+|---|---|---|
+| 200 | the data, reshaped | nothing |
+| 404 | `order_not_found`, a normal result | nothing |
+| 401 | `store_unavailable` (failed run) | **error**: our token is wrong |
+| 5xx, 422, not JSON | `store_unavailable` | warning with status and error code |
+| can't connect | retry once, then `store_unavailable` | info, then warning |
+| read timeout | `store_unavailable`, no retry | warning |
+
+The model gets a fixed, safe message ("don't guess; a colleague will follow up"); the details stay in our log. Checked live: a wrong token and a stopped store both gave the customer a calm reply.
+
+**Timeouts and retries.** Without a timeout, one hung store call hangs the conversation forever. Retry only what is safe: a failed *connection* never reached the store, so retrying is harmless; a read timeout may mean the store is slow, and retrying doubles the wait. Retrying a POST needs an idempotency key (D-023).
+
+**Async all the way down.** A sync HTTP call inside async code blocks the event loop, freezing every other conversation in the process. So `Tool.run`, `run_tool` and both engines' tool steps became `async`.
+
+**Shape data for the model.** Amounts as "₹1,199" (models are unreliable at dividing paise), dates as Indian calendar days (a UTC timestamp at 20:00 is the next day in India), and only what the conversation needs: no email or street address. Less data sent means less to leak.
+
+**The model's arguments are untrusted input.** The order number ends up in a URL path, so pydantic only lets letters, digits and dashes through: `../orders?email=x` never reaches the store.
+
+**Secrets by reference.** The tenant row says `STORE_API_TOKEN`, not the token. `resolve_secret()` looks it up (the environment, then `.env`); in Phase 9 the same function can ask AWS Secrets Manager.
+
+**Read-only on purpose.** store-api refunds whatever an authenticated caller asks (D-023). Until the policy engine and approvals exist (Phase 6), the agent can see refunds but not make them.
+
+**Testing over HTTP.** `httpx2.MockTransport` swaps the network for a function: every error case on demand, offline. A small opt-in test against the running store-api checks the fake still matches the real contract.
+
+**Seen live:** the model says "I've flagged this" and offers SMS updates, which it can't do. Instructions alone don't stop a model from over-promising; a real hand-over tool (Phase 4/6) and evals (Phase 8) will.
+
+### Test yourself
+1. Why does the support backend call store-api over HTTP instead of importing its code?
+2. Which store-api outcomes are normal results for the model, and which are failures? Why is a 401 logged as an error but a 404 not logged at all?
+3. Why retry a failed connection but not a read timeout? When would retrying a POST be safe?
+4. What goes wrong if a tool makes a blocking HTTP call inside the async agent?
+5. Why send "₹1,199" and an Indian date instead of `119900` paise and a UTC timestamp?
+6. What does the order-number pattern protect against?
+7. Where does the store token come from, and what would change to use AWS Secrets Manager?
+8. Why are the tools read-only in this step?
+9. What can a `MockTransport` test prove, and what needs the test against the running store?

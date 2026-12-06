@@ -12,7 +12,8 @@ whether and how to run it (Phase 6's safety rules will sit exactly here). The mo
 has no memory: every call sends the whole history again, which is why each step costs
 more than the last.
 
-LangGraph (Step 3.2) wraps this same loop in nodes and edges.
+LangGraph (Step 3.2) wraps this same loop in nodes and edges. The tools are passed in:
+the real ones read store-api (store_tools.py, Step 3.3); tests pass tools over a fake store.
 """
 
 import json
@@ -23,14 +24,17 @@ from typing import Any, Literal, Protocol
 
 from openai import AsyncOpenAI
 
-from support_agent.agents.demo_tools import Tool, ToolInputError, make_tools, parse_args
+from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
 
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
 You are the customer-support assistant of an Indian online store. Today is {today}.
-- Use the tools to look up orders and policies. Never invent order details or policies.
+- Use the tools to look up orders, shipments, payments and policies. Never invent order
+  details, dates, amounts or policies.
 - If an order isn't found, say so and ask the customer to check the number.
+- If a tool says the order system is unavailable, don't guess: say you couldn't check
+  just now and that a colleague will follow up.
 - Be brief and friendly. Amounts are in rupees.
 - You can only look things up. If the customer wants something changed (a refund, a
   cancellation, a new address), explain the policy and say a colleague will take it from
@@ -149,7 +153,7 @@ class AgentResult:
 # --- Running tools ----------------------------------------------------------------------
 
 
-def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
+async def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
     """Run one tool request. Problems become a JSON error *for the model to read*, so it
     can correct itself or tell the customer, instead of crashing the whole conversation."""
     tool = tools.get(request.name)
@@ -161,9 +165,11 @@ def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
         ok = False
     else:
         try:
-            result, ok = tool.run(parse_args(tool, request.arguments)), True
+            result, ok = await tool.run(parse_args(tool, request.arguments)), True
         except ToolInputError as exc:
             result, ok = {"error": "invalid_arguments", "message": str(exc)}, False
+        except ToolFailed as exc:  # an expected failure, with a message safe to show
+            result, ok = {"error": exc.error, "message": exc.message}, False
         except Exception:
             # A bug or outage in the tool. Log the details for us; tell the model only
             # that it failed, so nothing internal reaches the customer.
@@ -179,12 +185,12 @@ async def run_agent(
     question: str,
     *,
     model: Model,
+    tools: dict[str, Tool],
     max_steps: int,
     today: date | None = None,
 ) -> AgentResult:
     """Answer one customer message, using tools as often as needed, up to max_steps calls."""
     today = today or date.today()
-    tools = make_tools(today)
     tool_schemas = [t.schema for t in tools.values()]
     instructions = INSTRUCTIONS.format(today=today.isoformat())
     history: list[Any] = [{"role": "user", "content": question}]
@@ -202,7 +208,7 @@ async def run_agent(
             return AgentResult(turn.text, "answered", steps)
 
         # The model can ask for several tools in one turn; run them all, then ask again.
-        runs = [run_tool(tools, request) for request in turn.tool_requests]
+        runs = [await run_tool(tools, request) for request in turn.tool_requests]
         for request, tool_run in zip(turn.tool_requests, runs, strict=True):
             history.append(
                 {

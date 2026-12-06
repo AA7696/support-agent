@@ -34,6 +34,16 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from support_agent.agents.store_client import (
+    DEFAULT_STORE_TOKEN_REF,
+    OrderNotFound,
+    SecretNotFound,
+    StoreClient,
+    StoreUnavailable,
+    resolve_secret,
+)
+from support_agent.agents.store_tools import make_tools
+from support_agent.agents.tools import Tool
 from support_agent.api.app import create_app
 from support_agent.api.deps import get_session_factory, require
 from support_agent.auth.passwords import hash_password
@@ -270,3 +280,30 @@ async def login(client: AsyncClient, user: User) -> dict[str, str]:
     r = await client.post("/auth/login", json={"email": user.email, "password": PASSWORD})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+# --- The real store-api and model (opt-in: `-m store`, `-m live`) --------------------------
+
+
+@pytest.fixture
+async def live_store() -> AsyncIterator[StoreClient]:
+    """A client for the running store-api (`uv run store-reset` then `uv run store-api` in
+    store_api/). Skips the test if there is no token or the store isn't answering."""
+    try:
+        token = resolve_secret(DEFAULT_STORE_TOKEN_REF)
+    except SecretNotFound:
+        pytest.skip("STORE_API_TOKEN not set")
+    async with StoreClient(settings.store_api_url, token) as store:
+        try:
+            await store.get_order("ORD-10001")
+        except (StoreUnavailable, OrderNotFound):
+            pytest.skip(f"store-api not answering at {settings.store_api_url} (or not seeded)")
+        yield store
+
+
+@pytest.fixture
+def live_tools(live_store: StoreClient) -> dict[str, Tool]:
+    """The real tools over the running store-api, for tests that also call the model."""
+    if settings.openai_api_key is None:
+        pytest.skip("OPENAI_API_KEY not set")
+    return make_tools(live_store)

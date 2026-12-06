@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 3.3: Tools that call store-api** ⏳. Next up: replace the two fake tools with HTTP calls to store-api under the same names, with timeouts and error handling inside the tools.
+**Step 4.1: Triage and routing** ⏳. Next up: a triage step that reads the customer's message and routes it to the right department.
 
 ## Planning (finished 2026-12-04)
 
@@ -39,7 +39,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | | 2.3 Logins and roles (Argon2id passwords, HS256 JWT carrying the tenant, permission-based roles, `/auth/login`, `/auth/me`, `/conversations`, `support-create-user`, 121 tests) | ✅ | 2026-12-06 |
 | 3. First agent | 3.1 Tool calling with the raw OpenAI API (hand-written loop on the Responses API, 2 strict-schema tools over fake orders, step limit, trace, `support-agent-ask`, 146 offline tests + 1 live) | ✅ | 2026-12-06 |
 | | 3.2 The same agent in LangGraph (`StateGraph` with an agent node, a tools node and conditional edges, reducers, own step limit with `recursion_limit` as backstop, `--engine graph`, `--show-graph` Mermaid, identical results to 3.1 on 12 scenarios, 168 offline tests + 2 live) | ✅ | 2026-12-06 |
-| | 3.3 Tools that call store-api | ⏳ | |
+| | 3.3 Tools that call store-api (async `httpx2` client with timeouts and one connect retry, 404 vs unavailable, token resolved from the tenant's reference, 3 read-only tools plus policies, replies in rupees and Indian dates without contact details, fake store-api for tests, 202 offline tests + 3 against the running store) | ✅ | 2026-12-06 |
 | 4. Multi-layer agents | 4.1 Triage and routing | ⏳ | |
 | | 4.2 Managers and workers as subgraphs | ⏳ | |
 | | 4.3 Parallel branches and merging | ⏳ | |

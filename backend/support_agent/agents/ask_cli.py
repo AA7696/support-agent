@@ -1,7 +1,8 @@
 """`uv run support-agent-ask "Where is ORD-10002?"`: ask the agent, see each step.
 
 Prints every model call: the tools it asked for, what they returned, and the tokens used,
-then the final answer. Needs OPENAI_API_KEY in .env.
+then the final answer. Needs OPENAI_API_KEY and STORE_API_TOKEN in .env, and store-api
+running (`uv run store-api` in store_api/) for real order data.
 
 `--engine graph` runs the LangGraph version (Step 3.2) instead of the hand-written loop;
 `--show-graph` prints that graph as a Mermaid diagram and needs no key.
@@ -17,6 +18,14 @@ from openai import APIError, AsyncOpenAI
 
 from support_agent.agents.graph_agent import draw_graph, run_agent_graph
 from support_agent.agents.hand_loop import AgentResult, Model, OpenAIModel, run_agent
+from support_agent.agents.store_client import (
+    DEFAULT_STORE_TOKEN_REF,
+    SecretNotFound,
+    StoreClient,
+    resolve_secret,
+)
+from support_agent.agents.store_tools import make_tools
+from support_agent.agents.tools import Tool
 from support_agent.config import settings
 
 
@@ -69,9 +78,11 @@ def print_trace(result: AgentResult, out: TextIO) -> None:
     print(result.answer, file=out)
 
 
-async def ask(args: argparse.Namespace, model: Model, out: TextIO) -> AgentResult:
+async def ask(
+    args: argparse.Namespace, model: Model, tools: dict[str, Tool], out: TextIO
+) -> AgentResult:
     run = run_agent_graph if args.engine == "graph" else run_agent
-    result = await run(args.question, model=model, max_steps=args.max_steps)
+    result = await run(args.question, model=model, tools=tools, max_steps=args.max_steps)
     print_trace(result, out)
     return result
 
@@ -84,13 +95,26 @@ def main(argv: list[str] | None = None) -> int:
     if settings.openai_api_key is None:
         print("error: OPENAI_API_KEY is not set (add it to the repo's .env)", file=sys.stderr)
         return 1
+    # The version 1 tenant's store. Once conversations arrive through the API, the URL and
+    # the token reference come from the tenant's row instead.
+    try:
+        store_token = resolve_secret(DEFAULT_STORE_TOKEN_REF)
+    except SecretNotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     # Windows falls back to the old cp1252 encoding when output is piped or redirected,
     # which can't print "─", "✓" or "₹". Always write UTF-8.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
+    model = OpenAIModel(client, args.model)
+
+    async def run() -> None:
+        async with StoreClient(settings.store_api_url, store_token) as store:
+            await ask(args, model, make_tools(store), sys.stdout)
+
     try:
-        asyncio.run(ask(args, OpenAIModel(client, args.model), sys.stdout))
+        asyncio.run(run())
     except APIError as exc:  # bad key, unknown model, rate limit, network...
         print(f"error: OpenAI refused the request: {exc}", file=sys.stderr)
         return 1

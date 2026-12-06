@@ -7,12 +7,14 @@ requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.20.1",
     "fastapi>=0.165.2",
+    "httpx2>=2.18.0",
     "langgraph>=1.2.25",
     "openai>=3.65.0",
     "psycopg[binary]>=3.3.9",
     "pwdlib[argon2]>=0.4.2",
     "pydantic-settings>=2.16.4",
     "pyjwt>=2.15.1",
+    "python-dotenv>=1.2.4",
     "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn>=0.55.0",
 ]
@@ -38,7 +40,6 @@ module-root = ""
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.18.0",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
@@ -58,9 +59,13 @@ plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Routine runs stay offline and free; `uv run pytest -m live --no-cov` calls the real API.
-addopts = "-ra -m \"not live\" --cov=support_agent --cov-report=term-missing"
-markers = ["live: calls the real OpenAI API; skipped unless OPENAI_API_KEY is set"]
+# Routine runs stay offline and free. `uv run pytest -m store --no-cov` checks the running
+# store-api; `uv run pytest -m live --no-cov` also calls the real OpenAI API.
+addopts = "-ra -m \"not live and not store\" --cov=support_agent --cov-report=term-missing"
+markers = [
+    "live: calls the real OpenAI API (and store-api); skipped unless both are available",
+    "store: calls the running store-api; skipped unless it answers",
+]
 
 [tool.coverage.run]
 branch = true

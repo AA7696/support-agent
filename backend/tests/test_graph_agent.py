@@ -12,11 +12,13 @@ from typing import Any
 import pytest
 from langgraph.errors import GraphRecursionError
 
-from support_agent.agents import ask_cli, demo_tools, graph_agent
+from support_agent.agents import ask_cli, graph_agent
 from support_agent.agents.graph_agent import build_graph, draw_graph, run_agent_graph
 from support_agent.agents.hand_loop import HANDOVER_REPLY, run_agent
+from support_agent.agents.tools import Tool
 from support_agent.config import settings
-from tests.test_hand_loop import TODAY, ScriptedModel, _Exploding, answer, wants
+from tests.fake_store import TODAY, fake_tools
+from tests.test_hand_loop import ScriptedModel, answer, exploding, wants
 
 pytestmark = pytest.mark.anyio
 
@@ -97,20 +99,23 @@ async def test_graph_matches_the_hand_written_loop(scenario: Scenario) -> None:
     question, max_steps, hand_model = scenario()
     _, _, graph_model = scenario()
 
-    hand = await run_agent(question, model=hand_model, max_steps=max_steps, today=TODAY)
-    graph = await run_agent_graph(question, model=graph_model, max_steps=max_steps, today=TODAY)
+    hand = await run_agent(
+        question, model=hand_model, tools=fake_tools(), max_steps=max_steps, today=TODAY
+    )
+    graph = await run_agent_graph(
+        question, model=graph_model, tools=fake_tools(), max_steps=max_steps, today=TODAY
+    )
 
     assert graph == hand  # answer, stop reason and the whole step-by-step trace
     assert graph_model.calls == hand_model.calls  # same instructions, history and tools
 
 
-async def test_a_crashing_tool_is_handled_the_same_way(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    monkeypatch.setattr(demo_tools, "demo_orders", lambda today: _Exploding())
+async def test_a_crashing_tool_is_handled_the_same_way(caplog: pytest.LogCaptureFixture) -> None:
     model = ScriptedModel(wants(("lookup_order", {"order_number": "ORD-10002"})), answer("Sorry"))
     with caplog.at_level(logging.ERROR):
-        result = await run_agent_graph("Where?", model=model, max_steps=6, today=TODAY)
+        result = await run_agent_graph(
+            "Where?", model=model, tools=fake_tools(exploding), max_steps=6, today=TODAY
+        )
     output = result.steps[0].tool_runs[0].output
     assert json.loads(output) == {"error": "tool_failed", "message": "The tool failed"}
     assert "hunter2" in caplog.text
@@ -118,14 +123,14 @@ async def test_a_crashing_tool_is_handled_the_same_way(
 
 async def test_step_limit_counts_model_calls() -> None:
     model = ScriptedModel(wants(("search_policy", {"topic": "returns"})), repeat_last=True)
-    result = await run_agent_graph("x", model=model, max_steps=3, today=TODAY)
+    result = await run_agent_graph("x", model=model, tools=fake_tools(), max_steps=3, today=TODAY)
     assert (result.answer, result.stop_reason) == (HANDOVER_REPLY, "step_limit")
     assert len(model.calls) == len(result.steps) == 3
 
 
 async def test_the_final_state_holds_the_whole_history() -> None:
     model = ScriptedModel(wants(("search_policy", {"topic": "shipping"})), answer("3-7 days"))
-    graph = build_graph(model, max_steps=6, today=TODAY)
+    graph = build_graph(model, tools=fake_tools(), max_steps=6, today=TODAY)
     final = await graph.ainvoke(
         {
             "messages": [{"role": "user", "content": "Shipping?"}],
@@ -148,13 +153,13 @@ async def test_recursion_limit_is_a_backstop_if_the_stop_logic_breaks(
     # Pretend the step-limit rule is broken: the tools node never ends the run.
     real_build = graph_agent.build_graph
 
-    def build_without_limit(model: Any, *, max_steps: int, today: Any) -> Any:
-        return real_build(model, max_steps=10**6, today=today)
+    def build_without_limit(model: Any, *, tools: Any, max_steps: int, today: Any) -> Any:
+        return real_build(model, tools=tools, max_steps=10**6, today=today)
 
     monkeypatch.setattr(graph_agent, "build_graph", build_without_limit)
     model = ScriptedModel(wants(("search_policy", {"topic": "returns"})), repeat_last=True)
     with pytest.raises(GraphRecursionError):
-        await run_agent_graph("x", model=model, max_steps=3, today=TODAY)
+        await run_agent_graph("x", model=model, tools=fake_tools(), max_steps=3, today=TODAY)
     assert len(model.calls) == 4  # stopped by LangGraph after 2 * 3 + 2 node runs
 
 
@@ -181,7 +186,7 @@ async def test_command_can_use_the_graph_engine() -> None:
     )
     out = io.StringIO()
     args = ask_cli.parse_args(["Where is ORD-10002?", "--engine", "graph"])
-    result = await ask_cli.ask(args, model, out)
+    result = await ask_cli.ask(args, model, fake_tools(), out)
     assert result.stop_reason == "answered"
     assert "✓ lookup_order" in out.getvalue()
 
@@ -208,19 +213,19 @@ def test_a_question_is_required_without_show_graph(capsys: pytest.CaptureFixture
 
 
 @pytest.mark.live
-async def test_live_graph_agent_looks_up_the_order() -> None:
-    if settings.openai_api_key is None:
-        pytest.skip("OPENAI_API_KEY not set")
+async def test_live_graph_agent_answers_from_the_real_store(live_tools: dict[str, Tool]) -> None:
     from openai import AsyncOpenAI
 
     from support_agent.agents.hand_loop import OpenAIModel
 
+    assert settings.openai_api_key is not None  # checked by the live_tools fixture
     client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
     result = await run_agent_graph(
-        "Where is my order ORD-10002?",
+        "Where is my order ORD-10002, and when will it arrive?",
         model=OpenAIModel(client, settings.openai_model),
+        tools=live_tools,
         max_steps=settings.agent_max_steps,
     )
     assert result.stop_reason == "answered"
     calls = [r for s in result.steps for r in s.tool_runs]
-    assert any(r.name == "lookup_order" and "10002" in r.arguments for r in calls)
+    assert any(r.name == "track_shipment" and "10002" in r.arguments and r.ok for r in calls)

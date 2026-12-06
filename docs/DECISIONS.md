@@ -242,7 +242,7 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - **API:** OpenAI's Responses API through the official `openai` SDK (3.x, async client). Model from `OPENAI_MODEL` (`gpt-5-mini`), key from `OPENAI_API_KEY` with no default.
   - **Loop:** `run_agent()` asks the model with the tools on offer, runs every tool it asks for, appends the results (`function_call_output` with the matching `call_id`) and repeats. It stops when the model replies with no tool calls (`answered`), after `AGENT_MAX_STEPS` model calls (`step_limit`, default 6) or on an empty reply (`empty_reply`); the last two return a hand-over message.
   - **History on our side:** `store=False`, so OpenAI keeps no copy of conversations; the reply items go back into the history unchanged and reasoning is handed back encrypted (`include=["reasoning.encrypted_content"]`).
-  - **Tools:** a strict JSON schema per tool (`strict: true`, every property required, `additionalProperties: false`, enums where values are fixed) plus a pydantic model that checks the arguments again. For Step 3.1 the tools are fakes over five story orders; Step 3.3 replaces them with store-api calls under the same names.
+  - **Tools:** a strict JSON schema per tool (`strict: true`, every property required, `additionalProperties: false`, enums where values are fixed) plus a pydantic model that checks the arguments again. For Step 3.1 the tools are fakes over five story orders. *Replaced by D-030.*
   - **Failures are results:** unknown tool, invalid arguments and a crashing tool become a JSON error the model reads; crash details are logged, never sent. "Order not found" is a normal result.
   - **Model behind an interface:** the loop talks to a `Model` protocol; `OpenAIModel` is the only code that knows OpenAI. Tests use a scripted fake model; one `live` test calls the real API and is left out of routine runs (`-m "not live"`).
   - **Trace:** every step's text, tool runs and tokens are returned (`AgentResult`), shaped like the `agent_runs` and `tool_calls` tables; nothing is saved yet.
@@ -274,6 +274,27 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - **Keep both engines:** the loop is the single-agent baseline for Phase 8 and the reference the graph is tested against.
 - **Alternatives:** `create_react_agent` (one line, hides the graph); `ChatOpenAI` plus prebuilt `ToolNode` and `tools_condition` (more of the ecosystem, LangSmith tracing and streaming, but LangChain message objects replace D-028's formats); `recursion_limit` plus catching `GraphRecursionError` as the step limit (loses the state); LangGraph's `context_schema` / `Runtime` to inject the model (worth revisiting when graphs are built once and reused per request).
 - **Found while building:** the hand-written loop runs the tools on its last allowed step although the model never reads their results; the graph keeps this (`tools → END`) to stay identical. Revisit when tools can change things (Phase 6). The OpenAI reply objects in `messages` must become plain dicts before checkpointing (Phase 5.2).
+
+## D-030 Tools over store-api
+- **Status:** Accepted, 2026-12-06 (built in Step 3.3)
+- **Decision:**
+  - **HTTP only:** the backend reaches the store through `StoreClient` (`httpx2.AsyncClient`, now a runtime dependency), never by importing `store_api`.
+  - **Timeouts and retries:** 3 s to connect, 10 s overall. One retry on `ConnectError` / `ConnectTimeout` for GETs; none on read timeouts.
+  - **Outcomes:** 200 → data; 404 → `OrderNotFound`, which the tools return as a normal `order_not_found` result; everything else → `StoreUnavailable`, which the tools raise as `ToolFailed("store_unavailable", <fixed safe message>)`. `run_tool` reports `ToolFailed` as a failed run with that message. A 401 is logged as an error, other failures as warnings; the token is never logged.
+  - **Token:** `resolve_secret(ref)` reads the environment variable named by the tenant's `store_api_token_ref`, falling back to the repo's `.env` (`python-dotenv`). The command uses the version 1 tenant's reference (`STORE_API_TOKEN`) and `STORE_API_URL` until conversations come with a tenant.
+  - **Tools:** `lookup_order`, `track_shipment`, `get_payments` (read-only) plus `search_policy` (local; policy belongs to the support system). Order numbers must match `^[A-Za-z0-9-]{1,20}$` before they reach a URL.
+  - **Data for the model:** amounts in rupees, dates as Indian calendar days (fixed +05:30 offset), no customer email or street address.
+  - **Async tools:** `Tool.run` is async; both engines await `run_tool`. Several tool calls in one turn still run one after another.
+  - **Tools are injected:** `run_agent`, `build_graph` and `run_agent_graph` take `tools`; the fake tools are gone. Offline tests use a fake store-api over `httpx2.MockTransport`; `-m store` checks the running store-api, `-m live` also calls the model.
+- **Why:**
+  - **HTTP only:** auth stays real, the two systems deploy separately, and the store could be swapped for a real platform.
+  - **Retry rules:** a failed connection never reached the store, so a retry is safe; retrying a slow read only doubles the customer's wait.
+  - **Fixed failure message:** the model can't leak internals it never sees, and it's told not to guess.
+  - **Read-only:** store-api executes whatever an authenticated caller asks (D-023); refunds wait for the policy engine and approvals (Phase 6).
+  - **Data minimisation and readable values:** less personal data to leak; models handle "₹1,199" and a calendar day better than paise and UTC timestamps.
+  - **Sequential tool calls:** a deterministic trace, and identical behaviour in both engines; parallelism is Step 4.3's topic.
+- **Alternatives:** importing the store's services (fast, but couples the systems and fakes auth); `aiohttp` (no gain here) or `requests` (sync); a client generated from OpenAPI (worth it for big APIs); `tenacity` for retries (one hand-written retry is enough); a `propose_refund` tool now (deferred to Phase 6 with the real approval flow); full store replies to the model (more personal data than needed); `store_api_token` in `Settings` ignoring the reference (simpler, but the tenant row's reference would mean nothing).
+- **Found while building:** store-api's 401 code is `unauthorized`. Live, the model told customers "I've flagged this" and offered SMS updates, which it can't do; a real hand-over tool and evals should address it (Phases 4, 6, 8).
 
 ---
 
