@@ -1,0 +1,261 @@
+"""Departments as subgraphs (Step 4.2): a manager plans and delegates, workers look
+things up. Each department is its own compiled graph, used as one node by the triage graph.
+
+    START → manager ─(delegate)─▶ worker_a ─▶ manager
+               │      └────────▶ worker_b ─▶ manager
+               └─(reply, limit or failure)─▶ END
+
+- A worker is the Step 3.2 agent with its own instructions and at most two tools (D-002).
+  It sees only the manager's task, not the customer's message, and reports back.
+- The manager holds no tools. It fills in a form (manager.py): delegate, or reply. Its
+  reply is the department's answer, so the customer hears one voice.
+- State: `question` and `result` are shared with the triage graph, so LangGraph copies
+  them in and out. The rest (reports, the current decision, the trace so far, the count of
+  delegations) is private: the triage graph never sees it.
+"""
+
+import dataclasses
+import logging
+import operator
+from dataclasses import dataclass
+from datetime import date
+from typing import Annotated, Any, NotRequired, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from support_agent.agents.graph_agent import run_agent_graph
+from support_agent.agents.hand_loop import HANDOVER_REPLY, AgentResult, Model, Step, StopReason
+from support_agent.agents.manager import (
+    BillingDecision,
+    ManagerDecision,
+    ManagerModel,
+    ManagerTurn,
+    OrdersDecision,
+)
+from support_agent.agents.tools import Tool
+from support_agent.agents.triage import Department
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WorkerSetup:
+    job: str  # one line: what this worker is for, shown to it and to its manager
+    tool_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DepartmentSetup:
+    team: str
+    scope: str
+    form: type[ManagerDecision]  # its `worker` field lists exactly the workers below
+    workers: dict[str, WorkerSetup]
+    guidance: str = ""  # how this manager should split its usual requests, if needed
+
+
+DEPARTMENTS: dict[Department, DepartmentSetup] = {
+    "orders": DepartmentSetup(
+        team="Orders",
+        scope="order status, delivery, tracking, cancellations, address changes, wrong or "
+        "missing items",
+        form=OrdersDecision,
+        workers={
+            "tracking": WorkerSetup(
+                "Finds an order and where its parcel is: status, carrier, delivery dates.",
+                ("lookup_order", "track_shipment"),
+            ),
+            "order_help": WorkerSetup(
+                "Checks an order against the store's policies: cancelling, changing the "
+                "address, returning or replacing wrong or damaged items.",
+                ("lookup_order", "search_policy"),
+            ),
+        },
+    ),
+    "billing": DepartmentSetup(
+        team="Billing",
+        scope="refunds, returns, payments and charges",
+        form=BillingDecision,
+        workers={
+            "payments": WorkerSetup(
+                "Finds an order and its payments: what was paid, how, and any refunds.",
+                ("lookup_order", "get_payments"),
+            ),
+            "refunds": WorkerSetup(
+                "Checks whether an order qualifies for a return or refund: when it was "
+                "delivered, against the returns, refunds and damaged-or-lost policies. It "
+                "doesn't see payments and can't make refunds yet.",
+                ("track_shipment", "search_policy"),
+            ),
+        },
+        # The returns window counts from delivery, which only track_shipment shows; the
+        # amounts are in get_payments. Two workers, two tools each (D-002).
+        guidance="For a refund or return, ask payments what can be refunded and refunds "
+        "whether the order qualifies.",
+    ),
+}
+
+MANAGER_INSTRUCTIONS = """\
+You manage the {team} team ({scope}) of an Indian online store's customer support.
+Today is {today}. You have no tools: your workers look things up for you.
+
+Your workers:
+{workers}
+
+Each turn, decide one thing:
+- delegate: give one worker one task, when you need facts you don't have yet. Give every
+  task the order number if the customer gave one. Don't repeat a task already reported.
+- reply: once the reports answer the customer, or nothing needs looking up.
+{guidance}
+
+When you reply:
+- Use only facts from the reports. Never invent order details, dates, amounts or
+  policies. If a report says the system was unavailable or the order wasn't found, say so.
+- Be brief and friendly. Amounts are in rupees.
+- Nobody here can change anything yet. If the customer wants a refund, a cancellation or
+  a new address, explain the policy and say a colleague will take it from there.
+- For questions outside your team, say the right team will follow up."""
+
+WORKER_INSTRUCTIONS = """\
+You are the {name} worker on the {team} team of an Indian online store's customer
+support. Today is {{today}}. Your job: {job}
+- Your manager gives you one task. Do it with your tools and report back to your manager,
+  not to the customer.
+- Report only facts from the tools, briefly: order numbers, amounts and dates exactly as
+  the tools gave them. Never invent anything.
+- If an order isn't found or a tool says the system is unavailable, report exactly that.
+- If the task needs a tool you don't have, say so instead of guessing."""
+
+
+def manager_instructions(setup: DepartmentSetup, today: date) -> str:
+    workers = "\n".join(f"- {name}: {w.job}" for name, w in setup.workers.items())
+    guidance = f"- {setup.guidance}" if setup.guidance else ""
+    return MANAGER_INSTRUCTIONS.format(
+        team=setup.team,
+        scope=setup.scope,
+        today=today.isoformat(),
+        workers=workers,
+        guidance=guidance,
+    )
+
+
+def worker_instructions(setup: DepartmentSetup, name: str) -> str:
+    """A template with a {today} slot, as build_graph() expects."""
+    return WORKER_INSTRUCTIONS.format(name=name, team=setup.team, job=setup.workers[name].job)
+
+
+@dataclass(frozen=True)
+class Report:
+    worker: str
+    task: str
+    text: str
+
+
+def manager_messages(question: str, reports: list[Report]) -> list[dict[str, Any]]:
+    """What the manager reads: the customer's message, then each report. Reports come
+    from our own workers, so they go in as developer messages, apart from the customer."""
+    messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+    for r in reports:
+        content = f"Report from the {r.worker} worker.\nTask: {r.task}\n\n{r.text}"
+        messages.append({"role": "developer", "content": content})
+    return messages
+
+
+class DepartmentState(TypedDict):
+    question: str  # shared with the triage graph
+    result: AgentResult | None  # shared: the department's answer, set when it ends
+    # Private to the department. NotRequired: the triage graph doesn't send them, so they
+    # are missing until a node writes them (lists with a reducer start out empty).
+    reports: Annotated[list[Report], operator.add]
+    steps: Annotated[list[Step], operator.add]
+    manager_turns: Annotated[list[ManagerTurn], operator.add]
+    decision: NotRequired[ManagerDecision | None]
+    delegations: NotRequired[int]
+
+
+def build_department(
+    name: Department,
+    manager_model: ManagerModel,
+    model: Model,
+    *,
+    tools: dict[str, Tool],
+    max_steps: int,
+    max_delegations: int,
+    today: date,
+) -> CompiledStateGraph[Any]:
+    """One department's compiled graph. Add it to a parent graph as a node."""
+    setup = DEPARTMENTS[name]
+    instructions = manager_instructions(setup, today)
+
+    async def manager(state: DepartmentState) -> dict[str, Any]:
+        try:
+            turn = await manager_model.decide(
+                instructions=instructions,
+                messages=manager_messages(state["question"], state["reports"]),
+                form=setup.form,
+            )
+        except Exception as exc:  # outage, or a form that fails its validator
+            logger.exception("The %s manager failed", name)
+            turn = ManagerTurn(None, error=type(exc).__name__)
+        turn = dataclasses.replace(turn, agent=f"{name}.manager", after_steps=len(state["steps"]))
+        turns = [*state["manager_turns"], turn]
+        update: dict[str, Any] = {"manager_turns": [turn], "decision": turn.decision}
+
+        def finish(answer: str, stop_reason: StopReason) -> dict[str, Any]:
+            result = AgentResult(answer, stop_reason, state["steps"], manager_turns=turns)
+            return update | {"result": result}
+
+        decision = turn.decision
+        if decision is None:
+            return finish(HANDOVER_REPLY, "manager_failed")
+        if decision.action == "reply":
+            return finish(decision.reply, "answered")
+        if state.get("delegations", 0) >= max_delegations:
+            return finish(HANDOVER_REPLY, "delegation_limit")
+        return update | {"delegations": state.get("delegations", 0) + 1}
+
+    def worker(worker_name: str) -> Any:
+        template = worker_instructions(setup, worker_name)
+        label = f"{name}.{worker_name}"
+
+        async def node(state: DepartmentState) -> dict[str, Any]:
+            decision = state.get("decision")
+            assert decision is not None  # the edge only comes here after a delegation
+            # Only this worker's tools: the model is never even offered the others.
+            own_tools = {t: tools[t] for t in setup.workers[worker_name].tool_names}
+            result = await run_agent_graph(
+                decision.task,  # the task, not the customer's message
+                model=model,
+                tools=own_tools,
+                max_steps=max_steps,
+                today=today,
+                instructions=template,
+            )
+            text = (
+                result.answer
+                if result.stop_reason == "answered"
+                else f"(The worker couldn't finish: {result.stop_reason}.)"
+            )
+            return {
+                "reports": [Report(worker_name, decision.task, text)],
+                "steps": [dataclasses.replace(s, agent=label) for s in result.steps],
+            }
+
+        return node
+
+    def next_node(state: DepartmentState) -> str:
+        """After the manager: END once it set a result, else the worker it chose."""
+        if state["result"] is not None:
+            return END
+        decision = state.get("decision")
+        assert decision is not None and decision.worker is not None
+        return decision.worker
+
+    builder = StateGraph(DepartmentState)
+    builder.add_node("manager", manager)
+    for worker_name in setup.workers:
+        builder.add_node(worker_name, worker(worker_name))
+        builder.add_edge(worker_name, "manager")
+    builder.add_edge(START, "manager")
+    builder.add_conditional_edges("manager", next_node, [*setup.workers, END])
+    return builder.compile(name=name)

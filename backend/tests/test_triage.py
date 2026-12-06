@@ -12,9 +12,10 @@ from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from support_agent.agents import ask_cli
+from support_agent.agents.departments import DEPARTMENTS
 from support_agent.agents.hand_loop import HANDOVER_REPLY, AgentResult
+from support_agent.agents.manager import BillingDecision, OrdersDecision
 from support_agent.agents.routed_agent import (
-    DEPARTMENTS,
     _UnusedTriage,
     draw_routed_graph,
     run_routed,
@@ -30,7 +31,8 @@ from support_agent.agents.triage import (
 )
 from support_agent.config import Settings, settings
 from tests.fake_store import TODAY, fake_tools
-from tests.test_hand_loop import ScriptedModel, answer, wants
+from tests.test_departments import ScriptedManager, reply
+from tests.test_hand_loop import ScriptedModel, answer
 
 pytestmark = pytest.mark.anyio
 
@@ -60,20 +62,23 @@ def turn(triage: Triage | None, error: str | None = None) -> TriageTurn:
     return TriageTurn(triage, input_tokens=50, output_tokens=5, error=error)
 
 
-async def routed(question: str, triage: FakeTriage, model: ScriptedModel) -> AgentResult:
+async def routed(
+    question: str,
+    triage: FakeTriage,
+    model: ScriptedModel,
+    manager: ScriptedManager | None = None,
+) -> AgentResult:
     return await run_routed(
         question,
         triage_model=triage,
+        manager_model=manager or ScriptedManager(),
         model=model,
         tools=fake_tools(),
         max_steps=6,
+        max_delegations=3,
         min_confidence=THRESHOLD,
         today=TODAY,
     )
-
-
-def offered_tools(model: ScriptedModel) -> list[str]:
-    return [schema["name"] for schema in model.calls[0]["tools"]]
 
 
 # --- route(): the decision on its own ------------------------------------------------
@@ -128,36 +133,25 @@ def test_the_schema_tells_the_model_what_each_field_means() -> None:
 # --- The whole graph ------------------------------------------------------------------
 
 
-async def test_an_orders_question_reaches_the_orders_agent_with_only_its_tools() -> None:
+async def test_an_orders_question_reaches_the_orders_manager() -> None:
     triage = FakeTriage(turn(form("orders")))
-    model = ScriptedModel(
-        wants(("track_shipment", {"order_number": "ORD-10002"})), answer("Tomorrow.")
-    )
-    result = await routed("Where is ORD-10002?", triage, model)
+    manager = ScriptedManager(reply(OrdersDecision, "Tomorrow."))
+    result = await routed("Where is ORD-10002?", triage, ScriptedModel(), manager)
 
     assert (result.answer, result.stop_reason, result.route) == ("Tomorrow.", "answered", "orders")
     assert triage.messages == ["Where is ORD-10002?"]
-    assert offered_tools(model) == ["lookup_order", "track_shipment", "search_policy"]
-    assert result.steps[0].tool_runs[0].ok
+    assert manager.calls[0]["form"] is OrdersDecision
+    assert "Orders team" in manager.calls[0]["instructions"]
 
 
-async def test_a_billing_question_reaches_the_billing_agent_with_only_its_tools() -> None:
-    model = ScriptedModel(answer("Let me look into the charge."))
-    result = await routed("I was charged twice", FakeTriage(turn(form("billing"))), model)
-
+async def test_a_billing_question_reaches_the_billing_manager() -> None:
+    manager = ScriptedManager(reply(BillingDecision, "Let me look into the charge."))
+    result = await routed(
+        "I was charged twice", FakeTriage(turn(form("billing"))), ScriptedModel(), manager
+    )
     assert result.route == "billing"
-    assert offered_tools(model) == ["lookup_order", "get_payments", "search_policy"]
-    assert "Billing team" in model.calls[0]["instructions"]
-    assert TODAY.isoformat() in model.calls[0]["instructions"]
-
-
-async def test_a_department_cannot_run_another_departments_tool() -> None:
-    # The orders agent asks for a billing tool anyway: it isn't there to run.
-    model = ScriptedModel(wants(("get_payments", {"order_number": "ORD-10002"})), answer("Ok"))
-    result = await routed("Where?", FakeTriage(turn(form("orders"))), model)
-    run = result.steps[0].tool_runs[0]
-    assert not run.ok
-    assert "unknown_tool" in run.output
+    assert manager.calls[0]["form"] is BillingDecision
+    assert "Billing team" in manager.calls[0]["instructions"]
 
 
 @pytest.mark.parametrize(
@@ -165,18 +159,19 @@ async def test_a_department_cannot_run_another_departments_tool() -> None:
     [turn(form("orders", confidence=0.3)), turn(form("other")), turn(None, error="refused")],
     ids=["low_confidence", "other", "refused"],
 )
-async def test_unclear_messages_go_to_a_person_without_calling_the_agent(
+async def test_unclear_messages_go_to_a_person_without_calling_a_department(
     triage_turn: TriageTurn,
 ) -> None:
     model = ScriptedModel(answer("never sent"))
-    result = await routed("hmm, something's off", FakeTriage(triage_turn), model)
+    manager = ScriptedManager()
+    result = await routed("hmm, something's off", FakeTriage(triage_turn), model, manager)
 
     assert (result.answer, result.stop_reason, result.route) == (
         HANDOVER_REPLY,
         "escalated",
         "escalation",
     )
-    assert model.calls == []
+    assert (model.calls, manager.calls) == ([], [])
     assert result.triage == triage_turn
 
 
@@ -189,17 +184,21 @@ async def test_a_crashing_triage_escalates_and_is_logged(caplog: pytest.LogCaptu
 
 
 async def test_the_result_counts_the_triage_call_and_its_tokens() -> None:
-    model = ScriptedModel(answer("Hello!"))  # 100 in / 20 out
-    result = await routed("Hi", FakeTriage(turn(form("orders"))), model)  # 50 in / 5 out
-    assert (result.model_calls, result.input_tokens, result.output_tokens) == (2, 150, 25)
+    manager = ScriptedManager(reply(OrdersDecision, "Hello!"))  # 30 in / 10 out
+    result = await routed("Hi", FakeTriage(turn(form("orders"))), ScriptedModel(), manager)
+    assert (result.model_calls, result.input_tokens, result.output_tokens) == (2, 80, 15)
 
 
 def test_diagram_branches_to_three_nodes() -> None:
     diagram = draw_routed_graph()
     assert "__start__ --> triage;" in diagram
-    for node in ("orders", "billing", "escalation"):
-        assert f"triage -.-> {node};" in diagram  # dotted: the conditional edge
-        assert f"{node} --> __end__;" in diagram
+    # Dotted: the conditional edge. The departments are subgraphs, drawn open, so the
+    # edges go to their own start and come from their own end.
+    assert "triage -.-> escalation;" in diagram
+    assert "escalation --> __end__;" in diagram
+    for department in ("orders", "billing"):
+        assert f"triage -.-> {department}\\3a__start__;" in diagram
+        assert f"{department}\\3a__end__ --> __end__;" in diagram
 
 
 async def test_the_drawing_triage_is_never_meant_to_run() -> None:
@@ -256,20 +255,22 @@ def test_engine_defaults_to_triage() -> None:
 
 async def test_command_prints_the_triage_line() -> None:
     triage = FakeTriage(turn(form("billing", 0.86, urgency="high", mood="angry")))
+    manager = ScriptedManager(reply(BillingDecision, "Sorry!"))  # 30 in / 10 out
     out = io.StringIO()
     args = ask_cli.parse_args(["I was charged twice!"])
-    await ask_cli.ask(args, ScriptedModel(answer("Sorry!")), fake_tools(), out, triage)
+    await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, triage, manager)
     text = out.getvalue()
     assert "── triage (50 in / 5 out tokens)" in text
     assert "triage: billing · high · angry · 0.86 → billing" in text
     assert "reason: because" in text
-    assert "stop reason: answered · 2 model calls · 150 in / 25 out tokens" in text
+    assert "stop reason: answered · 2 model calls · 80 in / 15 out tokens" in text
 
 
 async def test_command_prints_a_failed_triage() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["Hi"])
-    await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, FakeTriage(turn(None, "refused")))
+    triage = FakeTriage(turn(None, "refused"))
+    await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, triage, ScriptedManager())
     text = out.getvalue()
     assert "failed (refused) → escalation" in text
     assert "stop reason: escalated · 1 model call ·" in text
@@ -282,7 +283,7 @@ async def test_the_triage_engine_needs_a_triage_model() -> None:
 
 def test_show_graph_draws_triage_by_default(capsys: pytest.CaptureFixture[str]) -> None:
     assert ask_cli.main(["--show-graph"]) == 0
-    assert "triage -.-> billing;" in capsys.readouterr().out
+    assert "triage -.-> billing\\3a__start__;" in capsys.readouterr().out
 
 
 # --- The real thing ---------------------------------------------------------------------
@@ -319,13 +320,16 @@ async def test_live_routed_agent_answers_from_the_real_store(
     live_tools: dict[str, Tool], openai_client: AsyncOpenAI
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
+    from support_agent.agents.manager import OpenAIManagerModel
 
     result = await run_routed(
         "Where is my order ORD-10002, and when will it arrive?",
         triage_model=OpenAITriageModel(openai_client, settings.triage_model),
+        manager_model=OpenAIManagerModel(openai_client, settings.openai_model),
         model=OpenAIModel(openai_client, settings.openai_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
+        max_delegations=settings.manager_max_delegations,
         min_confidence=settings.triage_min_confidence,
     )
     assert (result.route, result.stop_reason) == ("orders", "answered")

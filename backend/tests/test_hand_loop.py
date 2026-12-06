@@ -351,12 +351,13 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
     async def fake_ask(
-        args: Any, model: OpenAIModel, tools: Any, out: Any, triage_model: Any
+        args: Any, model: OpenAIModel, tools: Any, out: Any, triage_model: Any, manager: Any
     ) -> None:
         seen.update(
             question=args.question,
             model=model.model,
             triage_model=triage_model.model,
+            manager_model=manager.model,
             steps=args.max_steps,
             tools=sorted(tools),
         )
@@ -369,6 +370,7 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
         "question": "Hi",
         "model": "m",
         "triage_model": "t",
+        "manager_model": "m",
         "steps": 3,
         "tools": ["get_payments", "lookup_order", "search_policy", "track_shipment"],
     }
@@ -389,7 +391,7 @@ def test_command_needs_the_store_token(
 def test_command_reports_api_errors_in_one_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def refused(args: Any, model: Any, tools: Any, out: Any, triage_model: Any) -> None:
+    async def refused(*args: Any) -> None:
         raise APIConnectionError(request=httpx2.Request("POST", "https://api.openai.com"))
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))

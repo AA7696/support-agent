@@ -24,6 +24,7 @@ from typing import Any, Literal, Protocol
 
 from openai import AsyncOpenAI
 
+from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
 from support_agent.agents.triage import Route, TriageTurn
 
@@ -131,10 +132,15 @@ class Step:
     tool_runs: list[ToolRun]
     input_tokens: int
     output_tokens: int
+    agent: str = ""  # who made the call, e.g. "billing.refunds" (Step 4.2); "" for one agent
 
 
 # "escalated": triage sent the message straight to a person (Step 4.1).
-StopReason = Literal["answered", "step_limit", "empty_reply", "escalated"]
+# "delegation_limit": a manager wanted more workers than allowed; "manager_failed": the
+# manager's call failed or its form didn't make sense (Step 4.2). Both hand over.
+StopReason = Literal[
+    "answered", "step_limit", "empty_reply", "escalated", "delegation_limit", "manager_failed"
+]
 
 
 @dataclass
@@ -145,20 +151,24 @@ class AgentResult:
     # Set only when the message went through triage first (Step 4.1).
     triage: TriageTurn | None = None
     route: Route | None = None
+    # A department manager's decisions, in order (Step 4.2).
+    manager_turns: list[ManagerTurn] = field(default_factory=list)
 
     @property
     def model_calls(self) -> int:
-        return len(self.steps) + (1 if self.triage else 0)
+        return len(self.steps) + len(self.manager_turns) + (1 if self.triage else 0)
 
     @property
     def input_tokens(self) -> int:
         triage = self.triage.input_tokens if self.triage else 0
-        return triage + sum(s.input_tokens for s in self.steps)
+        managers = sum(t.input_tokens for t in self.manager_turns)
+        return triage + managers + sum(s.input_tokens for s in self.steps)
 
     @property
     def output_tokens(self) -> int:
         triage = self.triage.output_tokens if self.triage else 0
-        return triage + sum(s.output_tokens for s in self.steps)
+        managers = sum(t.output_tokens for t in self.manager_turns)
+        return triage + managers + sum(s.output_tokens for s in self.steps)
 
 
 # --- Running tools ----------------------------------------------------------------------

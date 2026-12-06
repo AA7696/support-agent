@@ -647,3 +647,32 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 6. Triage was meant to use the cheapest model. What did the measurement show, and what would make you try nano again?
 7. How does the graph make sure the Billing agent can't track a parcel?
 8. Why did a test fail with "Event loop is closed" when its own code was fine?
+
+## Step 4.2: Managers and workers as subgraphs
+
+**What was built:** Orders and Billing each became a team: a manager that plans and delegates, and two workers with two tools each. Each department is its own graph, plugged into the triage graph as one node.
+
+**A subgraph is a compiled graph used as a node.** `builder.add_node("billing", build_department(...))`. From outside it's one box; inside it has its own nodes, edges and state. `get_graph(xray=1)` draws it open.
+
+**What crosses the boundary is decided by the keys.** Keys both state shapes have (`question`, `result`) are copied in when the subgraph starts and out when it ends. Keys only the child has (reports, the current decision, the delegation count) never reach the parent; a test checks the parent's final state has exactly its own four keys. If the shapes shared nothing, you'd wrap the subgraph in a node function that maps the keys by hand.
+
+**The manager holds no tools.** It only decides, by filling in a form: delegate this task to that worker, or reply. Its form lists only its own workers, so structured output stops it naming another department's worker. A strict schema can't say "worker is required when delegating", so a validator checks that, and a broken form fails like a refusal.
+
+**Workers get the task, not the customer's message.** Least privilege again: a worker can't be steered by text it never sees, and it reports facts to its manager instead of talking to the customer. Reports go back as developer messages, apart from the customer's words.
+
+**Splitting tools shows where the data lives.** Live, the refunds worker (payments + policies) couldn't see the delivery date, so it couldn't check the 30-day returns window. Only `track_shipment` has that date. The fix moved the amounts to the payments worker and gave refunds `track_shipment`, keeping two tools each. A narrower tool set makes every gap visible: plan workers around the facts each decision needs.
+
+**Hierarchy costs calls.** The refund question took 8 model calls and about 10,000 tokens, roughly 2.5 times one department agent. What you buy: tight permissions (only the refunds worker will ever move money), focused prompts, and one place to add a department. Whether that's worth it is a Phase 8 measurement, not a belief.
+
+**Bound every loop.** The manager ↔ worker loop has its own cap (3 delegations), separate from each worker's step limit, and both end in a hand-over, not an error.
+
+### Test yourself
+1. What happens when you pass a compiled graph to `add_node`? How do you see its inside in the diagram?
+2. Which keys cross between the triage graph and a department, and why do `reports` and `delegations` never reach the parent?
+3. When would you wrap a subgraph in a node function instead of adding it directly?
+4. Why does the manager hold no tools? What stops the Billing manager from delegating to `tracking`?
+5. What does the validator on the manager's form catch that the JSON Schema can't?
+6. Why does a worker get the manager's task and not the customer's message?
+7. What went wrong with the first refunds worker, and why didn't the fix give it a third tool?
+8. Which two limits bound a department's work, and what happens at each?
+9. The refund question cost about 2.5 times more than in Step 4.1. What does the hierarchy buy in return, and how will you know if it's worth it?

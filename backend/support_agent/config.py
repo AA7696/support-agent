@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # Below this self-reported confidence, a message goes to a person, not a department.
     # A setting, so it can be tuned against real messages without changing code.
     triage_min_confidence: float = Field(default=0.7, ge=0, le=1)
+    # A department manager may hand out at most this many tasks per message (Step 4.2);
+    # wanting more ends in a hand-over. Each worker also has agent_max_steps.
+    manager_max_delegations: int = Field(default=3, ge=1)
 
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.

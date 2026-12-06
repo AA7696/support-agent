@@ -4,8 +4,9 @@ Prints every model call: the tools it asked for, what they returned, and the tok
 then the final answer. Needs OPENAI_API_KEY and STORE_API_TOKEN in .env, and store-api
 running (`uv run store-api` in store_api/) for real order data.
 
-By default the message goes through triage first (Step 4.1): a cheaper model sorts it and
-it is answered by the Orders or Billing agent, or handed to a person. `--engine graph`
+By default the message goes through triage first (Step 4.1) and is answered by the Orders
+or Billing department, where a manager delegates to workers (Step 4.2), or handed to a
+person. `--engine graph`
 runs the single LangGraph agent (Step 3.2), `--engine hand` the hand-written loop (3.1).
 `--show-graph` prints the engine's graph as a Mermaid diagram and needs no key.
 """
@@ -19,7 +20,8 @@ from typing import TextIO
 from openai import APIError, AsyncOpenAI
 
 from support_agent.agents.graph_agent import draw_graph, run_agent_graph
-from support_agent.agents.hand_loop import AgentResult, Model, OpenAIModel, run_agent
+from support_agent.agents.hand_loop import AgentResult, Model, OpenAIModel, Step, run_agent
+from support_agent.agents.manager import ManagerModel, ManagerTurn, OpenAIManagerModel
 from support_agent.agents.routed_agent import draw_routed_graph, run_routed
 from support_agent.agents.store_client import (
     DEFAULT_STORE_TOKEN_REF,
@@ -59,6 +61,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="below this, triage hands over to a person; default: %(default)s",
     )
     parser.add_argument(
+        "--max-delegations",
+        type=int,
+        default=settings.manager_max_delegations,
+        help="tasks a manager may hand out per message; default: %(default)s",
+    )
+    parser.add_argument(
         "--max-steps", type=int, default=settings.agent_max_steps, help="default: %(default)s"
     )
     args = parser.parse_args(argv)
@@ -90,21 +98,50 @@ def print_triage(result: AgentResult, out: TextIO) -> None:
     print(f"   reason: {short(t.reason)}", file=out)
 
 
+def print_manager_turn(turn: ManagerTurn, out: TextIO) -> None:
+    print(
+        f"\n── {turn.agent} ({turn.input_tokens} in / {turn.output_tokens} out tokens)",
+        file=out,
+    )
+    decision = turn.decision
+    if decision is None:
+        print(f"   failed ({turn.error}) → hand over", file=out)
+    elif decision.action == "delegate":
+        print(f'   → {decision.worker}: "{short(decision.task)}"', file=out)
+    else:
+        print("   replies to the customer", file=out)
+
+
+def print_step(step: Step, out: TextIO) -> None:
+    who = f" · {step.agent}" if step.agent else ""
+    print(
+        f"\n── step {step.number}{who} ({step.input_tokens} in / {step.output_tokens} out tokens)",
+        file=out,
+    )
+    if step.text and step.tool_runs:
+        print(f"   says: {short(step.text)}", file=out)
+    for run in step.tool_runs:
+        mark = "✓" if run.ok else "✗"
+        print(f"   {mark} {run.name}({run.arguments})", file=out)
+        print(f"     → {short(run.output)}", file=out)
+    if not step.tool_runs:
+        ending = "reports to its manager" if step.agent else "replies"
+        print(f"   {ending} (no tool calls, so the loop stops)", file=out)
+
+
 def print_trace(result: AgentResult, out: TextIO) -> None:
     print_triage(result, out)
-    for step in result.steps:
-        print(
-            f"\n── step {step.number} ({step.input_tokens} in / {step.output_tokens} out tokens)",
-            file=out,
-        )
-        if step.text and step.tool_runs:
-            print(f"   says: {short(step.text)}", file=out)
-        for run in step.tool_runs:
-            mark = "✓" if run.ok else "✗"
-            print(f"   {mark} {run.name}({run.arguments})", file=out)
-            print(f"     → {short(run.output)}", file=out)
-        if not step.tool_runs:
-            print("   replies (no tool calls, so the loop stops)", file=out)
+    # Manager decisions and agent steps, in the order they happened.
+    turns = iter(result.manager_turns)
+    turn = next(turns, None)
+    for index, step in enumerate(result.steps):
+        while turn is not None and turn.after_steps <= index:
+            print_manager_turn(turn, out)
+            turn = next(turns, None)
+        print_step(step, out)
+    while turn is not None:
+        print_manager_turn(turn, out)
+        turn = next(turns, None)
     print(
         f"\n══ stop reason: {result.stop_reason} · "
         f"{result.model_calls} model call{'' if result.model_calls == 1 else 's'} · "
@@ -120,16 +157,19 @@ async def ask(
     tools: dict[str, Tool],
     out: TextIO,
     triage_model: TriageModel | None = None,
+    manager_model: ManagerModel | None = None,
 ) -> AgentResult:
     if args.engine == "triage":
-        if triage_model is None:
-            raise ValueError("the triage engine needs a triage model")
+        if triage_model is None or manager_model is None:
+            raise ValueError("the triage engine needs a triage model and a manager model")
         result = await run_routed(
             args.question,
             triage_model=triage_model,
+            manager_model=manager_model,
             model=model,
             tools=tools,
             max_steps=args.max_steps,
+            max_delegations=args.max_delegations,
             min_confidence=args.min_confidence,
         )
     else:
@@ -161,10 +201,11 @@ def main(argv: list[str] | None = None) -> int:
     client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
     model = OpenAIModel(client, args.model)
     triage_model = OpenAITriageModel(client, args.triage_model)
+    manager_model = OpenAIManagerModel(client, args.model)
 
     async def run() -> None:
         async with StoreClient(settings.store_api_url, store_token) as store:
-            await ask(args, model, make_tools(store), sys.stdout, triage_model)
+            await ask(args, model, make_tools(store), sys.stdout, triage_model, manager_model)
 
     try:
         asyncio.run(run())
