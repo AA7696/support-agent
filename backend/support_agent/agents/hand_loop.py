@@ -1,0 +1,218 @@
+"""An agent written by hand: no framework, just a loop over the model (Step 3.1).
+
+    history = [customer's message]
+    repeat at most max_steps times:
+        ask the model, offering the tools
+        if it replied with text and no tool calls: that's the answer, stop
+        otherwise run each tool it asked for and add the results to history
+    out of steps: stop with a safe hand-over reply
+
+The model never runs anything itself: it only *asks* for a tool, and this code decides
+whether and how to run it (Phase 6's safety rules will sit exactly here). The model also
+has no memory: every call sends the whole history again, which is why each step costs
+more than the last.
+
+LangGraph (Step 3.2) wraps this same loop in nodes and edges.
+"""
+
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, Literal, Protocol
+
+from openai import AsyncOpenAI
+
+from support_agent.agents.demo_tools import Tool, ToolInputError, make_tools, parse_args
+
+logger = logging.getLogger(__name__)
+
+INSTRUCTIONS = """\
+You are the customer-support assistant of an Indian online store. Today is {today}.
+- Use the tools to look up orders and policies. Never invent order details or policies.
+- If an order isn't found, say so and ask the customer to check the number.
+- Be brief and friendly. Amounts are in rupees.
+- You can only look things up. If the customer wants something changed (a refund, a
+  cancellation, a new address), explain the policy and say a colleague will take it from
+  there."""
+
+HANDOVER_REPLY = (
+    "Sorry, I couldn't sort this out myself. I'm passing your question to a colleague, "
+    "who will get back to you shortly."
+)
+
+
+# --- What the loop needs from a model -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ToolRequest:
+    """The model asking to run a tool. `call_id` ties the result back to this request."""
+
+    call_id: str
+    name: str
+    arguments: str  # JSON text, exactly as the model wrote it
+
+
+@dataclass(frozen=True)
+class ModelTurn:
+    """One reply from the model: text, tool requests, or (rarely) both."""
+
+    text: str
+    tool_requests: list[ToolRequest]
+    # The reply's raw items, appended to the history unchanged so the model sees its own
+    # earlier turns (including any reasoning) on the next call.
+    history_items: list[Any]
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class Model(Protocol):
+    async def respond(
+        self, *, instructions: str, history: list[Any], tools: list[dict[str, Any]]
+    ) -> ModelTurn: ...
+
+
+class OpenAIModel:
+    """The real model, through OpenAI's Responses API."""
+
+    def __init__(self, client: AsyncOpenAI, model: str):
+        self.client = client
+        self.model = model
+
+    async def respond(
+        self, *, instructions: str, history: list[Any], tools: list[dict[str, Any]]
+    ) -> ModelTurn:
+        response = await self.client.responses.create(
+            model=self.model,
+            instructions=instructions,
+            input=history,
+            tools=tools,  # type: ignore[arg-type]  # plain dicts in the documented shape
+            # Don't keep customer conversations on OpenAI's side; we hold the history.
+            # Reasoning models then need their reasoning handed back in encrypted form.
+            store=False,
+            include=["reasoning.encrypted_content"],
+        )
+        requests = [
+            ToolRequest(call_id=item.call_id, name=item.name, arguments=item.arguments)
+            for item in response.output
+            if item.type == "function_call"
+        ]
+        usage = response.usage
+        return ModelTurn(
+            text=response.output_text,
+            tool_requests=requests,
+            history_items=list(response.output),
+            input_tokens=usage.input_tokens if usage else 0,
+            output_tokens=usage.output_tokens if usage else 0,
+        )
+
+
+# --- The trace: what happened, step by step --------------------------------------------
+
+
+@dataclass
+class ToolRun:
+    name: str
+    arguments: str
+    output: str  # the JSON text the model was given back
+    ok: bool  # False: unknown tool, bad arguments or the tool failed
+
+
+@dataclass
+class Step:
+    number: int
+    text: str
+    tool_runs: list[ToolRun]
+    input_tokens: int
+    output_tokens: int
+
+
+StopReason = Literal["answered", "step_limit", "empty_reply"]
+
+
+@dataclass
+class AgentResult:
+    answer: str
+    stop_reason: StopReason
+    steps: list[Step] = field(default_factory=list)
+
+    @property
+    def input_tokens(self) -> int:
+        return sum(s.input_tokens for s in self.steps)
+
+    @property
+    def output_tokens(self) -> int:
+        return sum(s.output_tokens for s in self.steps)
+
+
+# --- Running tools ----------------------------------------------------------------------
+
+
+def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
+    """Run one tool request. Problems become a JSON error *for the model to read*, so it
+    can correct itself or tell the customer, instead of crashing the whole conversation."""
+    tool = tools.get(request.name)
+    if tool is None:
+        result: dict[str, Any] = {
+            "error": "unknown_tool",
+            "message": f"There is no tool {request.name!r}. Available: {sorted(tools)}",
+        }
+        ok = False
+    else:
+        try:
+            result, ok = tool.run(parse_args(tool, request.arguments)), True
+        except ToolInputError as exc:
+            result, ok = {"error": "invalid_arguments", "message": str(exc)}, False
+        except Exception:
+            # A bug or outage in the tool. Log the details for us; tell the model only
+            # that it failed, so nothing internal reaches the customer.
+            logger.exception("Tool %s failed", request.name)
+            result, ok = {"error": "tool_failed", "message": "The tool failed"}, False
+    return ToolRun(request.name, request.arguments, json.dumps(result, ensure_ascii=False), ok)
+
+
+# --- The loop ---------------------------------------------------------------------------
+
+
+async def run_agent(
+    question: str,
+    *,
+    model: Model,
+    max_steps: int,
+    today: date | None = None,
+) -> AgentResult:
+    """Answer one customer message, using tools as often as needed, up to max_steps calls."""
+    today = today or date.today()
+    tools = make_tools(today)
+    tool_schemas = [t.schema for t in tools.values()]
+    instructions = INSTRUCTIONS.format(today=today.isoformat())
+    history: list[Any] = [{"role": "user", "content": question}]
+    steps: list[Step] = []
+
+    for number in range(1, max_steps + 1):
+        turn = await model.respond(instructions=instructions, history=history, tools=tool_schemas)
+        history.extend(turn.history_items)
+
+        # Stop condition: no tool requests means the model has given its answer.
+        if not turn.tool_requests:
+            steps.append(Step(number, turn.text, [], turn.input_tokens, turn.output_tokens))
+            if not turn.text.strip():
+                return AgentResult(HANDOVER_REPLY, "empty_reply", steps)
+            return AgentResult(turn.text, "answered", steps)
+
+        # The model can ask for several tools in one turn; run them all, then ask again.
+        runs = [run_tool(tools, request) for request in turn.tool_requests]
+        for request, tool_run in zip(turn.tool_requests, runs, strict=True):
+            history.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": request.call_id,
+                    "output": tool_run.output,
+                }
+            )
+        steps.append(Step(number, turn.text, runs, turn.input_tokens, turn.output_tokens))
+
+    # Out of steps while the model still wanted tools: stop rather than loop (and spend)
+    # forever, and hand over to a person.
+    return AgentResult(HANDOVER_REPLY, "step_limit", steps)

@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 3.1: Tool calling with the raw OpenAI API** ⏳. Next up: the first agent, written by hand as a loop over the model API, so the mechanics of tool calling are clear before LangGraph hides them.
+**Step 3.2: The same agent in LangGraph** ⏳. Next up: rebuild the Step 3.1 agent as a LangGraph graph (an agent node, a tools node and the edge between them), and compare it with the hand-written loop.
 
 ## Planning (finished 2026-12-04)
 
@@ -37,7 +37,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | 2. Backend foundation | 2.1 FastAPI app and database models (async SQLAlchemy, 7 tenant-scoped tables, automatic tenant filter, live/ready health checks, worker entry point, 42 tests) | ✅ | 2026-12-05 |
 | | 2.2 Alembic migrations (sync `env.py`, 3 revisions: pgvector, 7 tables, `demo-store` tenant; tests built from migrations, stairway and drift tests, 49 tests) | ✅ | 2026-12-06 |
 | | 2.3 Logins and roles (Argon2id passwords, HS256 JWT carrying the tenant, permission-based roles, `/auth/login`, `/auth/me`, `/conversations`, `support-create-user`, 121 tests) | ✅ | 2026-12-06 |
-| 3. First agent | 3.1 Tool calling with the raw OpenAI API | ⏳ | |
+| 3. First agent | 3.1 Tool calling with the raw OpenAI API (hand-written loop on the Responses API, 2 strict-schema tools over fake orders, step limit, trace, `support-agent-ask`, 146 offline tests + 1 live) | ✅ | 2026-12-06 |
 | | 3.2 The same agent in LangGraph | ⏳ | |
 | | 3.3 Tools that call store-api | ⏳ | |
 | 4. Multi-layer agents | 4.1 Triage and routing | ⏳ | |

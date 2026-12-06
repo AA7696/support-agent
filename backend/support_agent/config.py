@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     # How long a login token stays valid. Short, because a JWT can't be taken back early.
     jwt_expires_minutes: int = 60
 
+    # OpenAI (D-005). The key has no default: commands that call the model refuse to run
+    # without it. The model is a setting so it can change without touching code.
+    openai_api_key: SecretStr | None = None
+    openai_model: str = "gpt-5-mini"
+    # An agent stops after this many model calls, even if it still wants tools (Step 3.1).
+    agent_max_steps: int = 6
+
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.
     api_port: int = 8002

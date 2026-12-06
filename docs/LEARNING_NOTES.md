@@ -495,3 +495,43 @@ Every error carries a stable machine-readable `code` (for program logic) and a `
 9. Why do routes ask for a permission rather than checking the role?
 10. Why is another tenant's conversation a 404 and not a 403?
 11. Why does the api check `JWT_SECRET` at startup instead of at the first login?
+
+---
+
+## Step 3.1: Tool calling with the raw OpenAI API
+
+**What was built:** one agent with no framework: a loop that lets the model use two tools (look up an order, read a policy) until it can answer the customer.
+
+**What the loop does.**
+1. Start the history with the customer's message.
+2. Call the model with the instructions, the history and the tool schemas.
+3. If the reply has no tool calls, it's the answer: stop.
+4. Otherwise run each requested tool, append each result to the history under the request's `call_id`, and go back to 2.
+5. After `max_steps` model calls, stop anyway and hand over to a person.
+
+A real run: "Where is ORD-10002, and can I return ORD-10001?" took two model calls. In the first, the model asked for three tools at once (`lookup_order` twice, `search_policy` once); in the second, it read the results and answered. 1,047 tokens in, 760 out.
+
+**What an agent really is.** A model that can't do anything except write text, plus code that offers it a menu of tools and runs what it picks. The model *proposes*; our code *decides and executes*. That boundary is where safety rules go (Phase 6).
+
+**The model has no memory.** Each call sends the whole history again: the question, every tool request and every result. So each step costs more than the last (280 input tokens in step 1, 767 in step 2), and long conversations need trimming or summarising.
+
+**Tool schemas.** The model only ever sees a tool's name, description and JSON schema, so the description is part of the prompt: say *when* to use the tool. `strict: true` makes the model's arguments match the schema (every property required, `additionalProperties: false`); `enum` limits a value to a fixed list. Still validate the arguments in code: the model's output is input from outside.
+
+**Errors are results.** An unknown tool, bad arguments or a crashing tool go back to the model as a JSON error, so it can retry or explain. "Order not found" isn't an error at all. Crash details stay in our logs; the model and the customer only learn that the tool failed.
+
+**Stop conditions.** Answered (text with no tool calls); step limit (a confused model would otherwise loop and spend forever); empty reply. The last two hand over to a person rather than guess.
+
+**Testing an agent without a model.** Put the model behind an interface and script its replies: tests become free, offline and repeatable, and can check exactly what history the model would have seen. Keep one opt-in live test for the real API, out of routine runs.
+
+**Small lessons.** Build test fakes from the API's real JSON shape (it caught a required field). On Windows, piped output may be cp1252 and crash on `─ ✓ ₹`; switch stdout to UTF-8. `store=False` keeps conversations off OpenAI's servers.
+
+### Test yourself
+1. Describe the agent loop in five steps. What are its stop conditions?
+2. Why does the model never run a tool itself, and why does that matter for safety?
+3. Why did step 2 of the real run use almost three times the input tokens of step 1?
+4. What does `call_id` do, and what breaks without it?
+5. What does `strict: true` require of a schema, and why validate the arguments with pydantic anyway?
+6. Why send a tool's failure back to the model instead of raising an exception?
+7. What could happen without a step limit?
+8. How do you test an agent loop without calling the model? What can't that test catch?
+9. What does `store=False` change, and what must you then send on every call?

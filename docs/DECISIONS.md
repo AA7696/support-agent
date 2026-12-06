@@ -236,6 +236,28 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** bcrypt (fine, older, 72-byte limit); opaque session ids in Redis or Postgres (revocable by design, but a store lookup on every request and more to build); refresh tokens (for long sessions; consider in Phase 7); RS256 key pairs (only needed when other services verify tokens); an OAuth2 password form for login (Swagger-native, but form-encoded); an admin `POST /users` API (Phase 7, with the user-management screen); a managed identity provider such as Cognito or Auth0 (less to build, less to learn, external dependency).
 - **Not yet:** login rate limiting and lockout (Step 6.3, with Redis); multi-factor authentication; password reset.
 
+## D-028 The hand-written agent loop
+- **Status:** Accepted, 2026-12-06 (built in Step 3.1)
+- **Decision:**
+  - **API:** OpenAI's Responses API through the official `openai` SDK (3.x, async client). Model from `OPENAI_MODEL` (`gpt-5-mini`), key from `OPENAI_API_KEY` with no default.
+  - **Loop:** `run_agent()` asks the model with the tools on offer, runs every tool it asks for, appends the results (`function_call_output` with the matching `call_id`) and repeats. It stops when the model replies with no tool calls (`answered`), after `AGENT_MAX_STEPS` model calls (`step_limit`, default 6) or on an empty reply (`empty_reply`); the last two return a hand-over message.
+  - **History on our side:** `store=False`, so OpenAI keeps no copy of conversations; the reply items go back into the history unchanged and reasoning is handed back encrypted (`include=["reasoning.encrypted_content"]`).
+  - **Tools:** a strict JSON schema per tool (`strict: true`, every property required, `additionalProperties: false`, enums where values are fixed) plus a pydantic model that checks the arguments again. For Step 3.1 the tools are fakes over five story orders; Step 3.3 replaces them with store-api calls under the same names.
+  - **Failures are results:** unknown tool, invalid arguments and a crashing tool become a JSON error the model reads; crash details are logged, never sent. "Order not found" is a normal result.
+  - **Model behind an interface:** the loop talks to a `Model` protocol; `OpenAIModel` is the only code that knows OpenAI. Tests use a scripted fake model; one `live` test calls the real API and is left out of routine runs (`-m "not live"`).
+  - **Trace:** every step's text, tool runs and tokens are returned (`AgentResult`), shaped like the `agent_runs` and `tool_calls` tables; nothing is saved yet.
+  - **Command:** `support-agent-ask "question"` prints the trace and the answer.
+- **Why:**
+  - **By hand first (D-004):** knowing the loop makes LangGraph's `agent → tools → agent` graph obvious and debuggable, and gives a single-agent baseline for Phase 8.
+  - **Responses API:** OpenAI's recommended API for new work; with reasoning models it carries reasoning across tool calls.
+  - **Strict schemas plus pydantic:** strict mode makes malformed arguments rare; our own check means we never rely on that (the habit Phase 6 builds on).
+  - **Errors back to the model:** it can correct a bad call or tell the customer, instead of the conversation crashing.
+  - **Step limit:** a confused model would otherwise loop, and spend, without end.
+  - **`store=False`:** customer conversations shouldn't sit on a third party's servers for 30 days by default.
+  - **Live test opt-in:** routine test runs stay free, offline and deterministic.
+- **Alternatives:** Chat Completions (older, very widely known, the format other providers copy); `previous_response_id` with `store=True` (OpenAI keeps the history, less to send, but it holds the data); the SDK's `openai-agents` package or LangGraph right away (less code, less understanding); calling store-api in this step (mixes the loop with HTTP, which is Step 3.3's job).
+- **Found while building:** on Windows, piped or redirected output uses cp1252, which can't print `─ ✓ ₹`; the command switches stdout to UTF-8. The test fake for an OpenAI reply is built from API-shaped JSON, which caught a field this SDK version requires.
+
 ---
 
 ## Open questions

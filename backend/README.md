@@ -9,6 +9,7 @@ uv run alembic upgrade head   # create / update the database schema (run after e
 uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
 uv run support-worker    # worker process (a startup check until Step 5.1)
+uv run support-agent-ask "Where is ORD-10002?"   # the hand-written agent (needs OPENAI_API_KEY)
 uv run pytest            # tests + coverage (uses a separate support_agent_test database)
 uv run ruff check . && uv run ruff format .
 uv run mypy support_agent tests migrations
@@ -26,6 +27,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
+| `support_agent/agents/` | Step 3.1: an agent loop written by hand (`hand_loop.py`), two fake tools, the ask command |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |
@@ -67,6 +69,21 @@ the password can't be piped in.
 Errors everywhere use `{"error": {"code": ..., "message": ...}}` (`not_authenticated`,
 `invalid_token`, `invalid_credentials`, `forbidden`, `conversation_not_found`,
 `invalid_request`, `not_found`, `internal_error`).
+
+## The hand-written agent (Step 3.1)
+
+`hand_loop.py` is an agent with no framework: ask the model (OpenAI Responses API) with
+the tools on offer; if it asks for tools, run them and send the results back; repeat until
+it answers with text, or stop after `AGENT_MAX_STEPS` calls and hand over to a person.
+
+- Tools (`demo_tools.py`): `lookup_order` and `search_policy`, each a strict JSON schema
+  (what the model sees) plus a pydantic check (what our code trusts). They read five fake
+  story orders; Step 3.3 swaps in real store-api calls.
+- Unknown tools, bad arguments and crashing tools become JSON errors the model reads, not
+  exceptions. Crash details go to the log only.
+- `store=False`: OpenAI keeps no copy of the conversation; we send the history each time.
+- Tests use a scripted fake model (no network, no cost). One `live` test calls the real
+  API; plain `uv run pytest` leaves it out, `uv run pytest -m live --no-cov` runs it.
 
 ## Windows note
 
