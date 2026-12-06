@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from langgraph.errors import GraphRecursionError
+from openai import AsyncOpenAI
 
 from support_agent.agents import ask_cli, graph_agent
 from support_agent.agents.graph_agent import build_graph, draw_graph, run_agent_graph
@@ -153,8 +154,8 @@ async def test_recursion_limit_is_a_backstop_if_the_stop_logic_breaks(
     # Pretend the step-limit rule is broken: the tools node never ends the run.
     real_build = graph_agent.build_graph
 
-    def build_without_limit(model: Any, *, tools: Any, max_steps: int, today: Any) -> Any:
-        return real_build(model, tools=tools, max_steps=10**6, today=today)
+    def build_without_limit(model: Any, *, max_steps: int, **kwargs: Any) -> Any:
+        return real_build(model, max_steps=10**6, **kwargs)
 
     monkeypatch.setattr(graph_agent, "build_graph", build_without_limit)
     model = ScriptedModel(wants(("search_policy", {"topic": "returns"})), repeat_last=True)
@@ -191,15 +192,11 @@ async def test_command_can_use_the_graph_engine() -> None:
     assert "✓ lookup_order" in out.getvalue()
 
 
-def test_engine_defaults_to_the_hand_written_loop() -> None:
-    assert ask_cli.parse_args(["Hi"]).engine == "hand"
-
-
 def test_show_graph_needs_no_question_and_no_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(settings, "openai_api_key", None)
-    assert ask_cli.main(["--show-graph"]) == 0
+    assert ask_cli.main(["--show-graph", "--engine", "graph"]) == 0
     assert "agent -.-> tools;" in capsys.readouterr().out
 
 
@@ -213,16 +210,14 @@ def test_a_question_is_required_without_show_graph(capsys: pytest.CaptureFixture
 
 
 @pytest.mark.live
-async def test_live_graph_agent_answers_from_the_real_store(live_tools: dict[str, Tool]) -> None:
-    from openai import AsyncOpenAI
-
+async def test_live_graph_agent_answers_from_the_real_store(
+    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
 
-    assert settings.openai_api_key is not None  # checked by the live_tools fixture
-    client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
     result = await run_agent_graph(
         "Where is my order ORD-10002, and when will it arrive?",
-        model=OpenAIModel(client, settings.openai_model),
+        model=OpenAIModel(openai_client, settings.openai_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
     )

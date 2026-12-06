@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from openai import APIConnectionError
+from openai import APIConnectionError, AsyncOpenAI
 from openai.types.responses import Response
 from pydantic import SecretStr
 
@@ -328,7 +328,8 @@ async def test_command_prints_each_step_and_the_answer() -> None:
         answer("Your lamp arrives tomorrow."),
     )
     out = io.StringIO()
-    await ask_cli.ask(ask_cli.parse_args(["Where is ORD-10002?"]), model, fake_tools(), out)
+    args = ask_cli.parse_args(["Where is ORD-10002?", "--engine", "hand"])
+    await ask_cli.ask(args, model, fake_tools(), out)
     text = out.getvalue()
     assert "── step 1 (100 in / 10 out tokens)" in text
     assert "says: Let me check that for you." in text
@@ -349,18 +350,25 @@ def test_command_needs_an_api_key(
 def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
-    async def fake_ask(args: Any, model: OpenAIModel, tools: Any, out: Any) -> None:
+    async def fake_ask(
+        args: Any, model: OpenAIModel, tools: Any, out: Any, triage_model: Any
+    ) -> None:
         seen.update(
-            question=args.question, model=model.model, steps=args.max_steps, tools=sorted(tools)
+            question=args.question,
+            model=model.model,
+            triage_model=triage_model.model,
+            steps=args.max_steps,
+            tools=sorted(tools),
         )
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
     monkeypatch.setattr(ask_cli, "resolve_secret", lambda ref: "store-token")
     monkeypatch.setattr(ask_cli, "ask", fake_ask)
-    assert ask_cli.main(["Hi", "--model", "m", "--max-steps", "3"]) == 0
+    assert ask_cli.main(["Hi", "--model", "m", "--triage-model", "t", "--max-steps", "3"]) == 0
     assert seen == {
         "question": "Hi",
         "model": "m",
+        "triage_model": "t",
         "steps": 3,
         "tools": ["get_payments", "lookup_order", "search_policy", "track_shipment"],
     }
@@ -381,7 +389,7 @@ def test_command_needs_the_store_token(
 def test_command_reports_api_errors_in_one_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def refused(args: Any, model: Any, tools: Any, out: Any) -> None:
+    async def refused(args: Any, model: Any, tools: Any, out: Any, triage_model: Any) -> None:
         raise APIConnectionError(request=httpx2.Request("POST", "https://api.openai.com"))
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
@@ -401,14 +409,12 @@ def test_one_model_call_is_singular() -> None:
 
 
 @pytest.mark.live
-async def test_live_agent_looks_up_the_order(live_tools: dict[str, Tool]) -> None:
-    from openai import AsyncOpenAI
-
-    assert settings.openai_api_key is not None  # checked by the live_tools fixture
-    client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
+async def test_live_agent_looks_up_the_order(
+    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+) -> None:
     result = await run_agent(
         "Where is my order ORD-10002?",
-        model=OpenAIModel(client, settings.openai_model),
+        model=OpenAIModel(openai_client, settings.openai_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
     )

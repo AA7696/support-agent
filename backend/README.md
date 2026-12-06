@@ -9,9 +9,10 @@ uv run alembic upgrade head   # create / update the database schema (run after e
 uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
 uv run support-worker    # worker process (a startup check until Step 5.1)
-uv run support-agent-ask "Where is ORD-10002?"   # the hand-written agent (needs OPENAI_API_KEY, store-api running)
-uv run support-agent-ask "Where is ORD-10002?" --engine graph  # the LangGraph version
-uv run support-agent-ask --show-graph   # print the agent graph as Mermaid (no key needed)
+uv run support-agent-ask "Where is ORD-10002?"   # triage, then Orders or Billing (needs OPENAI_API_KEY, store-api running)
+uv run support-agent-ask "Where is ORD-10002?" --engine graph  # one LangGraph agent, no triage
+uv run support-agent-ask "Where is ORD-10002?" --engine hand   # the hand-written loop
+uv run support-agent-ask --show-graph   # print the triage graph as Mermaid (no key needed)
 uv run pytest            # tests + coverage (uses a separate support_agent_test database)
 uv run ruff check . && uv run ruff format .
 uv run mypy support_agent tests migrations
@@ -29,7 +30,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
-| `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). The ask command |
+| `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). The ask command |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |

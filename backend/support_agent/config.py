@@ -6,7 +6,7 @@ Nothing secret has a default here: secrets come only from the environment.
 
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # support_agent/config.py -> parents[2] is the repo root, where .env lives.
@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-5-mini"
     # An agent stops after this many model calls, even if it still wants tools (Step 3.1).
     agent_max_steps: int = 6
+    # Triage (Step 4.1): a model that only sorts each message before an agent answers it.
+    # gpt-5-mini, not nano: nano misrouted clear messages and wobbled between runs, and
+    # its long reasoning made it barely cheaper per call (D-031).
+    triage_model: str = "gpt-5-mini"
+    # Below this self-reported confidence, a message goes to a person, not a department.
+    # A setting, so it can be tuned against real messages without changing code.
+    triage_min_confidence: float = Field(default=0.7, ge=0, le=1)
 
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.

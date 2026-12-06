@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 4.1: Triage and routing** ⏳. Next up: a triage step that reads the customer's message and routes it to the right department.
+**Step 4.2: Managers and workers as subgraphs** ⏳. Next up: Orders and Billing become subgraphs, each with a manager that delegates to workers holding one or two tools.
 
 ## Planning (finished 2026-12-04)
 
@@ -40,7 +40,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | 3. First agent | 3.1 Tool calling with the raw OpenAI API (hand-written loop on the Responses API, 2 strict-schema tools over fake orders, step limit, trace, `support-agent-ask`, 146 offline tests + 1 live) | ✅ | 2026-12-06 |
 | | 3.2 The same agent in LangGraph (`StateGraph` with an agent node, a tools node and conditional edges, reducers, own step limit with `recursion_limit` as backstop, `--engine graph`, `--show-graph` Mermaid, identical results to 3.1 on 12 scenarios, 168 offline tests + 2 live) | ✅ | 2026-12-06 |
 | | 3.3 Tools that call store-api (async `httpx2` client with timeouts and one connect retry, 404 vs unavailable, token resolved from the tenant's reference, 3 read-only tools plus policies, replies in rupees and Indian dates without contact details, fake store-api for tests, 202 offline tests + 3 against the running store) | ✅ | 2026-12-06 |
-| 4. Multi-layer agents | 4.1 Triage and routing | ⏳ | |
+| 4. Multi-layer agents | 4.1 Triage and routing (structured output with a Pydantic `Triage` form, `orders`/`billing`/`other`, a conditional edge to Orders, Billing or escalation, confidence threshold 0.7, departments with their own tools, triage on gpt-5-mini after nano misrouted live, 233 offline tests + 5 live/store) | ✅ | 2026-12-06 |
 | | 4.2 Managers and workers as subgraphs | ⏳ | |
 | | 4.3 Parallel branches and merging | ⏳ | |
 | | 4.4 Supervisor | ⏳ | |

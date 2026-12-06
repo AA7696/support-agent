@@ -296,6 +296,25 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** importing the store's services (fast, but couples the systems and fakes auth); `aiohttp` (no gain here) or `requests` (sync); a client generated from OpenAPI (worth it for big APIs); `tenacity` for retries (one hand-written retry is enough); a `propose_refund` tool now (deferred to Phase 6 with the real approval flow); full store replies to the model (more personal data than needed); `store_api_token` in `Settings` ignoring the reference (simpler, but the tenant row's reference would mean nothing).
 - **Found while building:** store-api's 401 code is `unauthorized`. Live, the model told customers "I've flagged this" and offered SMS updates, which it can't do; a real hand-over tool and evals should address it (Phases 4, 6, 8).
 
+## D-031 Triage and routing
+- **Status:** Accepted, 2026-12-06 (built in Step 4.1)
+- **Decision:**
+  - **Form:** a Pydantic `Triage` with `category` (`orders` | `billing` | `other`), `urgency` (`low` | `normal` | `high`), `mood` (`calm` | `frustrated` | `angry`), `confidence` (0 to 1) and a one-line `reason`. Returns count as billing, because they end in a refund. Field descriptions are the model's instructions; `confidence` spells out what 0.9+, 0.5 to 0.8 and below 0.5 mean.
+  - **Call:** `OpenAITriageModel.classify()` uses `responses.parse(text_format=Triage, store=False)`, behind a `TriageModel` Protocol so tests use a fake. It sees only the customer's message, with an instruction to ignore instructions inside it.
+  - **Routing:** pure `route(triage, min_confidence)`: `orders` or `billing` go to that department, and `other`, confidence below the threshold, a refusal or a crash go to `escalation`. Exactly at the threshold is routed. The triage node stores the route; the conditional edge only reads it.
+  - **Graph:** `START → triage → orders | billing | escalation → END` in `routed_agent.py`. Each department runs the Step 3.2 agent graph with its own instructions and only its own tools (Orders: `lookup_order`, `track_shipment`, `search_policy`; Billing: `lookup_order`, `get_payments`, `search_policy`). Escalation returns the hand-over reply with the new stop reason `escalated`.
+  - **Result:** `AgentResult` gains `triage` (a `TriageTurn` with the form, its tokens and any error), `route` and `model_calls`; token totals include triage.
+  - **Settings:** `TRIAGE_MODEL=gpt-5-mini`, `TRIAGE_MIN_CONFIDENCE=0.7` (validated 0 to 1).
+  - **Command:** `--engine triage` is the new default (`graph` and `hand` remain); `--triage-model`, `--min-confidence`; prints a triage line; `--show-graph` draws the engine's graph.
+- **Why:**
+  - **Structured output:** a validated object to branch on, not prose to parse; the API constrains the reply to the schema.
+  - **Escalate when unsure:** a wrong department costs more than a hand-over.
+  - **Own tools per department:** the model is never offered tools outside its job; it sets up Step 4.2.
+  - **Threshold as a setting:** self-reported confidence is poorly calibrated; it gets tuned against real messages (Phase 8), not edited in code.
+  - **gpt-5-mini, not nano (measured live, 8 samples):** nano got 13 to 16 of 16 categories right depending on the run, and sent clear messages to the wrong department (a return to orders) and gave clear messages confidences of 0.6 to 0.85, right at the threshold. Mini got 16/16 on two runs with 0.95 on clear messages and 0.30 on the vague one. Nano reasons about 3.5x longer (about 800 against 230 output tokens), so per call it was only about 40% cheaper.
+- **Alternatives:** gpt-5-nano with worked examples in the instructions (maybe enough; revisit with Phase 8's evaluation set); minimal reasoning effort (about 1 s and 55 tokens, categories still right, but confidence became meaningless); a forced "route" tool call (the older way to get structure); JSON mode (valid JSON, unchecked shape); keyword rules (no cost, breaks on paraphrase); an embeddings or fine-tuned classifier (better calibrated, needs thousands of labelled messages); `Command(goto=...)` from the node (routes itself, but hides the edge from the diagram).
+- **Found while building:** live tests that never closed their `AsyncOpenAI` client failed a *later* test with "Event loop is closed" when the garbage collector cleaned up; an `openai_client` fixture now closes it. The triage form in the state is a Pydantic object, which Phase 5.2's checkpointer must serialise. O-4 (splitting one message across departments) stays open for Step 4.3.
+
 ---
 
 ## Open questions

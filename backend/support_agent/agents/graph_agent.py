@@ -50,11 +50,17 @@ class AgentState(TypedDict):
 
 
 def build_graph(
-    model: Model, *, tools: dict[str, Tool], max_steps: int, today: date
+    model: Model,
+    *,
+    tools: dict[str, Tool],
+    max_steps: int,
+    today: date,
+    instructions: str = INSTRUCTIONS,
 ) -> CompiledStateGraph[Any]:
-    """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly."""
+    """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly.
+    `instructions` is a template with a {today} slot; each department has its own (4.1)."""
     tool_schemas = [t.schema for t in tools.values()]
-    instructions = INSTRUCTIONS.format(today=today.isoformat())
+    instructions = instructions.format(today=today.isoformat())
 
     async def agent(state: AgentState) -> dict[str, Any]:
         """Ask the model. With no tool requests, its reply is the answer and the run ends."""
@@ -117,10 +123,17 @@ async def run_agent_graph(
     tools: dict[str, Tool],
     max_steps: int,
     today: date | None = None,
+    instructions: str = INSTRUCTIONS,
 ) -> AgentResult:
     """Answer one customer message through the graph. Same signature and result as
     hand_loop.run_agent(), so callers can't tell the two engines apart."""
-    graph = build_graph(model, tools=tools, max_steps=max_steps, today=today or date.today())
+    graph = build_graph(
+        model,
+        tools=tools,
+        max_steps=max_steps,
+        today=today or date.today(),
+        instructions=instructions,
+    )
     initial: AgentState = {
         "messages": [{"role": "user", "content": question}],
         "steps": [],

@@ -25,6 +25,7 @@ from typing import Any, Literal, Protocol
 from openai import AsyncOpenAI
 
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
+from support_agent.agents.triage import Route, TriageTurn
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,8 @@ class Step:
     output_tokens: int
 
 
-StopReason = Literal["answered", "step_limit", "empty_reply"]
+# "escalated": triage sent the message straight to a person (Step 4.1).
+StopReason = Literal["answered", "step_limit", "empty_reply", "escalated"]
 
 
 @dataclass
@@ -140,14 +142,23 @@ class AgentResult:
     answer: str
     stop_reason: StopReason
     steps: list[Step] = field(default_factory=list)
+    # Set only when the message went through triage first (Step 4.1).
+    triage: TriageTurn | None = None
+    route: Route | None = None
+
+    @property
+    def model_calls(self) -> int:
+        return len(self.steps) + (1 if self.triage else 0)
 
     @property
     def input_tokens(self) -> int:
-        return sum(s.input_tokens for s in self.steps)
+        triage = self.triage.input_tokens if self.triage else 0
+        return triage + sum(s.input_tokens for s in self.steps)
 
     @property
     def output_tokens(self) -> int:
-        return sum(s.output_tokens for s in self.steps)
+        triage = self.triage.output_tokens if self.triage else 0
+        return triage + sum(s.output_tokens for s in self.steps)
 
 
 # --- Running tools ----------------------------------------------------------------------

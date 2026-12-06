@@ -619,3 +619,31 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 7. Where does the store token come from, and what would change to use AWS Secrets Manager?
 8. Why are the tools read-only in this step?
 9. What can a `MockTransport` test prove, and what needs the test against the running store?
+
+## Step 4.1: Triage and routing
+
+**What was built:** a triage step in front of the agent. A model fills in a form (category, urgency, mood, confidence, reason) and a conditional edge sends the message to the Orders agent, the Billing agent or a person.
+
+**Structured output.** Give the API a schema (here a Pydantic class) and it constrains the model's reply to it: `responses.parse(..., text_format=Triage)` returns a validated `Triage`, or `None` if the model refuses. Field descriptions travel inside the schema, so they *are* the instructions. JSON mode only promises valid JSON, not your shape.
+
+**Routing is plain Python.** The model classifies; `route()` decides. Keeping the decision out of the model makes it testable (each category, just below and exactly at the threshold) and keeps rules like "unsure means a person" out of the prompt.
+
+**Confidence is a rough signal.** Measured live: with a vague description, nano gave clear messages 0.6 to 0.85, right on the 0.7 threshold, and the same message moved between runs. Spelling out what each range means helped, but nano still wobbled. A model's "0.9" is not a 90% chance of being right; tune the threshold against real messages (Phase 8).
+
+**A cheaper model isn't always cheaper.** gpt-5-nano costs less per token but reasoned about 3.5 times longer than gpt-5-mini, so it was only about 40% cheaper per call, and it misrouted messages. Measure accuracy and cost per call before choosing on price per token.
+
+**Each department gets only its tools.** The Orders agent is never offered `get_payments`; if it asks anyway, `run_tool` answers `unknown_tool`. Fewer tools means less to confuse the model and less that can go wrong.
+
+**Fail towards a person.** Triage that crashes, refuses, says `other` or is unsure goes to escalation instead of crashing the conversation or guessing.
+
+**Close your clients.** An unclosed async HTTP client is cleaned up later by the garbage collector, after its event loop has gone, and the error lands on whichever test runs then. The failure showed up in the new test but was caused by older ones.
+
+### Test yourself
+1. What does structured output guarantee that JSON mode doesn't? What does `output_parsed` hold when the model refuses?
+2. Why do the field descriptions matter as much as the instructions?
+3. Why is `route()` a separate pure function instead of letting the model name the next node?
+4. Which messages go to escalation? Why is "exactly at the threshold" routed?
+5. Why is the threshold a setting, and why shouldn't `confidence=0.95` be taken at face value?
+6. Triage was meant to use the cheapest model. What did the measurement show, and what would make you try nano again?
+7. How does the graph make sure the Billing agent can't track a parcel?
+8. Why did a test fail with "Event loop is closed" when its own code was fine?

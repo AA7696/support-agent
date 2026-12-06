@@ -24,6 +24,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi import Depends
 from httpx2 import ASGITransport, AsyncClient
+from openai import AsyncOpenAI
 from pydantic import SecretStr
 from sqlalchemy import make_url
 from sqlalchemy.ext.asyncio import (
@@ -307,3 +308,14 @@ def live_tools(live_store: StoreClient) -> dict[str, Tool]:
     if settings.openai_api_key is None:
         pytest.skip("OPENAI_API_KEY not set")
     return make_tools(live_store)
+
+
+@pytest.fixture
+async def openai_client() -> AsyncIterator[AsyncOpenAI]:
+    """A real OpenAI client, closed after the test. An unclosed one is cleaned up later by
+    the garbage collector, after its event loop has gone, and fails whatever test is
+    running then with "Event loop is closed". Skips the test without OPENAI_API_KEY."""
+    if settings.openai_api_key is None:
+        pytest.skip("OPENAI_API_KEY not set")
+    async with AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60) as c:
+        yield c
