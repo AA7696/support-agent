@@ -10,6 +10,8 @@ uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
 uv run support-worker    # worker process (a startup check until Step 5.1)
 uv run support-agent-ask "Where is ORD-10002?"   # the hand-written agent (needs OPENAI_API_KEY)
+uv run support-agent-ask "Where is ORD-10002?" --engine graph  # the LangGraph version
+uv run support-agent-ask --show-graph   # print the agent graph as Mermaid (no key needed)
 uv run pytest            # tests + coverage (uses a separate support_agent_test database)
 uv run ruff check . && uv run ruff format .
 uv run mypy support_agent tests migrations
@@ -27,7 +29,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
-| `support_agent/agents/` | Step 3.1: an agent loop written by hand (`hand_loop.py`), two fake tools, the ask command |
+| `support_agent/agents/` | Step 3.1: an agent loop written by hand (`hand_loop.py`), two fake tools, the ask command. Step 3.2: the same agent as a LangGraph graph (`graph_agent.py`) |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |
@@ -84,6 +86,18 @@ it answers with text, or stop after `AGENT_MAX_STEPS` calls and hand over to a p
 - `store=False`: OpenAI keeps no copy of the conversation; we send the history each time.
 - Tests use a scripted fake model (no network, no cost). One `live` test calls the real
   API; plain `uv run pytest` leaves it out, `uv run pytest -m live --no-cov` runs it.
+
+## The same agent in LangGraph (Step 3.2)
+
+`graph_agent.py` rebuilds the hand-written loop as a LangGraph `StateGraph`: an `agent`
+node (ask the model), a `tools` node (run what it asked for) and conditional edges that
+end the run once a node sets a stop reason. It reuses `OpenAIModel`, `run_tool` and the
+tools unchanged, and `run_agent_graph()` returns the same `AgentResult` as `run_agent()`.
+
+- The step limit is our own `model_calls` counter. LangGraph's `recursion_limit`
+  (`2 * max_steps + 2`) is only a backstop.
+- `tests/test_graph_agent.py` runs every Step 3.1 scenario through both engines and checks
+  the results and the requests sent to the model are identical.
 
 ## Windows note
 

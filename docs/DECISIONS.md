@@ -258,6 +258,23 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** Chat Completions (older, very widely known, the format other providers copy); `previous_response_id` with `store=True` (OpenAI keeps the history, less to send, but it holds the data); the SDK's `openai-agents` package or LangGraph right away (less code, less understanding); calling store-api in this step (mixes the loop with HTTP, which is Step 3.3's job).
 - **Found while building:** on Windows, piped or redirected output uses cp1252, which can't print `─ ✓ ₹`; the command switches stdout to UTF-8. The test fake for an OpenAI reply is built from API-shaped JSON, which caught a field this SDK version requires.
 
+## D-029 The agent as a LangGraph graph
+- **Status:** Accepted, 2026-12-06 (built in Step 3.2)
+- **Decision:**
+  - **Package:** `langgraph` (1.2.x) only. No `langchain-openai`: the nodes call our own `Model` (`OpenAIModel`) and `run_tool`, so D-028's choices (Responses API, strict schemas, `store=False`, errors as results) carry over unchanged.
+  - **Graph:** `START → agent`, `agent → tools | END`, `tools → agent | END`. The node that ends the run sets `stop_reason` and `answer`; the conditional edges only read `stop_reason`.
+  - **State:** `AgentState` TypedDict. `messages` and `steps` append (`operator.add` reducer); `model_calls`, `last_turn`, `answer` and `stop_reason` are replaced. Only data in the state; the model and tools come in through a closure in `build_graph()`.
+  - **Step limit:** our own `model_calls` counter against `AGENT_MAX_STEPS`, as in D-028. `recursion_limit = 2 * max_steps + 2` is only a backstop.
+  - **Same result type:** `run_agent_graph()` returns `AgentResult`, like `run_agent()`. Both engines stay; the command picks one with `--engine hand|graph` (default `hand`) and prints the Mermaid diagram with `--show-graph`.
+  - **Proof of equivalence:** tests run every scenario through both engines and compare the result and the requests sent to the model.
+- **Why:**
+  - **Own nodes, not LangChain's prebuilt `ToolNode` / `ChatOpenAI`:** the step teaches LangGraph alone, behaviour is identical by construction, and one dependency is added instead of several.
+  - **Own step limit:** LangGraph 1.2's default recursion limit is about 10,000, and hitting it raises `GraphRecursionError` and loses the trace; ours ends with the hand-over reply and a full trace.
+  - **Data-only state:** Phase 5.2 saves the state after every node; clients can't be serialised.
+  - **Keep both engines:** the loop is the single-agent baseline for Phase 8 and the reference the graph is tested against.
+- **Alternatives:** `create_react_agent` (one line, hides the graph); `ChatOpenAI` plus prebuilt `ToolNode` and `tools_condition` (more of the ecosystem, LangSmith tracing and streaming, but LangChain message objects replace D-028's formats); `recursion_limit` plus catching `GraphRecursionError` as the step limit (loses the state); LangGraph's `context_schema` / `Runtime` to inject the model (worth revisiting when graphs are built once and reused per request).
+- **Found while building:** the hand-written loop runs the tools on its last allowed step although the model never reads their results; the graph keeps this (`tools → END`) to stay identical. Revisit when tools can change things (Phase 6). The OpenAI reply objects in `messages` must become plain dicts before checkpointing (Phase 5.2).
+
 ---
 
 ## Open questions

@@ -535,3 +535,41 @@ A real run: "Where is ORD-10002, and can I return ORD-10001?" took two model cal
 7. What could happen without a step limit?
 8. How do you test an agent loop without calling the model? What can't that test catch?
 9. What does `store=False` change, and what must you then send on every call?
+
+## Step 3.2: The same agent in LangGraph
+
+**What was built:** the Step 3.1 agent as a LangGraph graph. Same model adapter, same tools, same `AgentResult`; only the control flow moved into LangGraph.
+
+**The mapping.** The hand-written loop was already a state machine; LangGraph makes each part explicit:
+
+| Hand-written loop | LangGraph |
+|---|---|
+| local variables (`history`, `steps`, the counter) | the state schema (`AgentState`, a `TypedDict`) |
+| the "ask the model" and "run the tools" blocks | the `agent` and `tools` nodes |
+| `if not turn.tool_requests: return` | a conditional edge that reads `stop_reason` |
+| `history.extend(...)` | a reducer (`Annotated[list, operator.add]`) |
+| the `for` loop | the edge `tools → agent` |
+
+**Nodes return updates, not state.** A node gets the current state and returns only the keys it changed. LangGraph merges them in: a key with a reducer is combined with the old value (here `operator.add` appends to `messages` and `steps`); a key without one is replaced (`model_calls`, `stop_reason`). Reducers matter most when parallel branches write the same key (Step 4.3).
+
+**Conditional edges.** A function from state to the name of the next node (or `END`). Passing the list of possible targets lets LangGraph draw the edges (dotted in the diagram). Here the nodes decide *whether* to stop by setting `stop_reason`; the edges only read it.
+
+**What goes in the state.** Only data. The model client and the tools reach the nodes through a closure in `build_graph()`, because in Phase 5.2 the state is saved to Postgres after every node, and a client can't be saved. (The OpenAI reply objects in `messages` will need turning into plain dicts by then.)
+
+**Step limits.** LangGraph 1.2's `recursion_limit` defaults to about 10,000 node runs, so it doesn't protect against a runaway agent, and hitting it raises `GraphRecursionError` and loses the state. The real limit is our own `model_calls` counter; `recursion_limit = 2 * max_steps + 2` is a backstop. One agent + tools round is two node runs ("supersteps").
+
+**A faithful copy, quirks included.** The hand-written loop runs the tools on its last allowed step even though the model never sees their results. The graph does the same (the `tools → END` edge), so the two stay identical. Once tools can change things (refunds), that last run deserves a second look.
+
+**Proving "same behaviour".** Run the same scripted model through both engines and compare the whole `AgentResult` *and* the exact requests sent to the model. 12 scenarios, all identical. Live, both engines made the same tool calls in the same two steps; only the wording differed, because the model doesn't repeat itself.
+
+**What LangGraph adds (so far, nothing visible).** On one agent the graph is more code than the loop. What it buys comes later: state it can see means it can save after every node (5.2), pause before a node and resume (6.2), run nodes in parallel (4.3) and nest graphs (4.2). The loop can't do any of that without rewriting it into... a graph.
+
+### Test yourself
+1. Map each part of the hand-written loop to its LangGraph equivalent.
+2. What does a reducer do? Which keys of `AgentState` have one, and what would break if `messages` didn't?
+3. Why does `add_conditional_edges` take a list of possible targets?
+4. Why are the model and the tools passed through a closure instead of stored in the state?
+5. What is LangGraph's default `recursion_limit`, and why isn't it our step limit?
+6. Why is the backstop `2 * max_steps + 2` and not `max_steps`?
+7. Where in this graph would a "pause for human approval" go, and why couldn't the Step 3.1 loop do it?
+8. How do the tests prove the graph behaves the same as the loop?

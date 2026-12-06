@@ -1,7 +1,10 @@
-"""`uv run support-agent-ask "Where is ORD-10002?"`: ask the hand-written agent, see each step.
+"""`uv run support-agent-ask "Where is ORD-10002?"`: ask the agent, see each step.
 
 Prints every model call: the tools it asked for, what they returned, and the tokens used,
 then the final answer. Needs OPENAI_API_KEY in .env.
+
+`--engine graph` runs the LangGraph version (Step 3.2) instead of the hand-written loop;
+`--show-graph` prints that graph as a Mermaid diagram and needs no key.
 """
 
 import argparse
@@ -12,18 +15,31 @@ from typing import TextIO
 
 from openai import APIError, AsyncOpenAI
 
+from support_agent.agents.graph_agent import draw_graph, run_agent_graph
 from support_agent.agents.hand_loop import AgentResult, Model, OpenAIModel, run_agent
 from support_agent.config import settings
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="support-agent-ask", description=__doc__.split("\n")[0])
-    parser.add_argument("question", help="what the customer asks, in quotes")
+    parser.add_argument("question", nargs="?", help="what the customer asks, in quotes")
+    parser.add_argument(
+        "--engine",
+        choices=["hand", "graph"],
+        default="hand",
+        help="hand-written loop (Step 3.1) or LangGraph (Step 3.2); default: %(default)s",
+    )
+    parser.add_argument(
+        "--show-graph", action="store_true", help="print the LangGraph diagram and exit"
+    )
     parser.add_argument("--model", default=settings.openai_model, help="default: %(default)s")
     parser.add_argument(
         "--max-steps", type=int, default=settings.agent_max_steps, help="default: %(default)s"
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.question is None and not args.show_graph:
+        parser.error("a question is required (or use --show-graph)")
+    return args
 
 
 def short(text: str, limit: int = 160) -> str:
@@ -54,13 +70,17 @@ def print_trace(result: AgentResult, out: TextIO) -> None:
 
 
 async def ask(args: argparse.Namespace, model: Model, out: TextIO) -> AgentResult:
-    result = await run_agent(args.question, model=model, max_steps=args.max_steps)
+    run = run_agent_graph if args.engine == "graph" else run_agent
+    result = await run(args.question, model=model, max_steps=args.max_steps)
     print_trace(result, out)
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.show_graph:
+        print(draw_graph())
+        return 0
     if settings.openai_api_key is None:
         print("error: OPENAI_API_KEY is not set (add it to the repo's .env)", file=sys.stderr)
         return 1

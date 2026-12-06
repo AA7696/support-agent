@@ -1,0 +1,147 @@
+"""The Step 3.1 agent rebuilt as a LangGraph graph (Step 3.2). Same behaviour, new shape.
+
+    START → agent ─(tools wanted)─▶ tools ─(steps left)─▶ agent
+              └─(answer / empty)─▶ END      └─(step limit)─▶ END
+
+What moved where, compared with hand_loop.run_agent():
+
+- local variables (history, steps, the loop counter)  → AgentState, with reducers
+- "ask the model" / "run the tools" blocks             → the agent and tools nodes
+- `if not turn.tool_requests: return ...`              → the agent node sets stop_reason,
+                                                          and a conditional edge reads it
+- the `for` loop                                        → the edge tools → agent
+
+The model, the tools and run_tool() are reused unchanged, so only the control flow is
+LangGraph's. The model and tools reach the nodes through a closure, not the state: the
+state holds only data, because Phase 5.2 saves it to Postgres after every node.
+"""
+
+import operator
+from datetime import date
+from typing import Annotated, Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from support_agent.agents.demo_tools import make_tools
+from support_agent.agents.hand_loop import (
+    HANDOVER_REPLY,
+    INSTRUCTIONS,
+    AgentResult,
+    Model,
+    ModelTurn,
+    Step,
+    StopReason,
+    run_tool,
+)
+
+
+class AgentState(TypedDict):
+    """Everything the graph knows. A node returns only the keys it changes; LangGraph
+    merges them in: keys with a reducer are combined with the old value (operator.add
+    appends lists), the others are replaced."""
+
+    messages: Annotated[list[Any], operator.add]  # the history sent to the model
+    steps: Annotated[list[Step], operator.add]  # the trace, one entry per model call
+    model_calls: int
+    last_turn: ModelTurn | None  # the model's latest reply, for the tools node
+    answer: str
+    stop_reason: StopReason | None  # set by the node that ends the run
+
+
+def build_graph(model: Model, *, max_steps: int, today: date) -> CompiledStateGraph[Any]:
+    """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly."""
+    tools = make_tools(today)
+    tool_schemas = [t.schema for t in tools.values()]
+    instructions = INSTRUCTIONS.format(today=today.isoformat())
+
+    async def agent(state: AgentState) -> dict[str, Any]:
+        """Ask the model. With no tool requests, its reply is the answer and the run ends."""
+        turn = await model.respond(
+            instructions=instructions, history=state["messages"], tools=tool_schemas
+        )
+        update: dict[str, Any] = {
+            "messages": turn.history_items,
+            "model_calls": state["model_calls"] + 1,
+            "last_turn": turn,
+        }
+        if not turn.tool_requests:
+            step = Step(update["model_calls"], turn.text, [], turn.input_tokens, turn.output_tokens)
+            empty = not turn.text.strip()
+            update |= {
+                "steps": [step],
+                "answer": HANDOVER_REPLY if empty else turn.text,
+                "stop_reason": "empty_reply" if empty else "answered",
+            }
+        return update
+
+    def tools_node(state: AgentState) -> dict[str, Any]:
+        """Run every tool the model asked for and add the results to the history. Out of
+        steps afterwards: end with the hand-over reply, as the hand-written loop does."""
+        turn = state["last_turn"]
+        assert turn is not None  # the agent node always runs first
+        runs = [run_tool(tools, request) for request in turn.tool_requests]
+        outputs = [
+            {"type": "function_call_output", "call_id": request.call_id, "output": run.output}
+            for request, run in zip(turn.tool_requests, runs, strict=True)
+        ]
+        step = Step(state["model_calls"], turn.text, runs, turn.input_tokens, turn.output_tokens)
+        update: dict[str, Any] = {"messages": outputs, "steps": [step]}
+        if state["model_calls"] >= max_steps:
+            update |= {"answer": HANDOVER_REPLY, "stop_reason": "step_limit"}
+        return update
+
+    def stop_or(next_node: str) -> Any:
+        """A conditional edge: END once a node has set a stop reason, else next_node."""
+
+        def route(state: AgentState) -> str:
+            return END if state["stop_reason"] else next_node
+
+        return route
+
+    builder = StateGraph(AgentState)
+    builder.add_node("agent", agent)
+    builder.add_node("tools", tools_node)
+    builder.add_edge(START, "agent")
+    # The list names every possible target, so the diagram can draw the edges.
+    builder.add_conditional_edges("agent", stop_or("tools"), ["tools", END])
+    builder.add_conditional_edges("tools", stop_or("agent"), ["agent", END])
+    return builder.compile()
+
+
+async def run_agent_graph(
+    question: str,
+    *,
+    model: Model,
+    max_steps: int,
+    today: date | None = None,
+) -> AgentResult:
+    """Answer one customer message through the graph. Same signature and result as
+    hand_loop.run_agent(), so callers can't tell the two engines apart."""
+    graph = build_graph(model, max_steps=max_steps, today=today or date.today())
+    initial: AgentState = {
+        "messages": [{"role": "user", "content": question}],
+        "steps": [],
+        "model_calls": 0,
+        "last_turn": None,
+        "answer": "",
+        "stop_reason": None,
+    }
+    # Our step limit ends the run after max_steps agent + tools pairs. LangGraph's own
+    # recursion limit (about 10,000 steps by default) is only a backstop if that logic
+    # ever breaks; hitting it raises GraphRecursionError.
+    final = await graph.ainvoke(initial, {"recursion_limit": 2 * max_steps + 2})
+    return AgentResult(final["answer"], final["stop_reason"], final["steps"])
+
+
+class _UnusedModel:
+    """Stands in for the model when the graph is only drawn, never run."""
+
+    async def respond(self, **_: Any) -> ModelTurn:
+        raise RuntimeError("this graph is only for drawing")
+
+
+def draw_graph() -> str:
+    """The graph as a Mermaid diagram (paste it into https://mermaid.live)."""
+    graph = build_graph(_UnusedModel(), max_steps=1, today=date.today())
+    return graph.get_graph().draw_mermaid()
