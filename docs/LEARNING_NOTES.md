@@ -405,3 +405,46 @@ Every error carries a stable machine-readable `code` (for program logic) and a `
 8. Three messages written in one transaction came back with the same `created_at`. Why, and what fixed it?
 9. Why does `/health/live` not check the database?
 10. Why store the name of the store token rather than the token itself?
+
+---
+
+## Step 2.2: Alembic migrations
+
+**What was built:** the backend database is now created and changed only by versioned Alembic migrations: enable pgvector, create the seven tables, seed the version 1 tenant. The tests build their database the same way.
+
+**Why not `create_all`.** It only creates tables that are missing. Add a column to a model and `create_all` does nothing, because the table already exists. It has no history and no undo, and it can't move data. Migrations are like commits for the schema: numbered, ordered, each with an `upgrade()` and a `downgrade()`.
+
+**How Alembic knows where a database is.** It keeps a one-row table, `alembic_version`, holding the current revision id. Each revision names its parent (`down_revision`), forming a chain from `<base>` to `head`. `upgrade head` runs only the revisions after the stored one.
+
+**Autogenerate and its limits.** `alembic revision --autogenerate` compares the models with the live database and drafts the operations. It's a draft:
+- A rename looks like drop plus add, which loses the column's data. Write `op.alter_column(..., new_column_name=...)` by hand.
+- It can't see data changes, Python-side defaults (`default=True` lives in the ORM, not the database) or CHECK constraint changes.
+- Type and server-default changes are only noticed with `compare_type` / `compare_server_default`.
+
+**Data migrations.** A migration that inserts or changes rows describes the table inline with `sa.table()` / `sa.column()` and never imports the models. The models will change; the migration must still run on a fresh database later, exactly as written.
+
+**Sync `env.py`, async app.** `env.py` is the file Alembic runs to connect. Migrations are one-off and sequential, so they use a plain sync engine; the app stays async. psycopg 3 serves both with the same URL.
+
+**Never edit a migration that has run somewhere else.** Other databases already recorded it as done and won't run it again, so an edit makes environments differ silently. Add a new revision instead.
+
+**Testing migrations.**
+- *Build the test schema from the migrations*, so the suite runs on the schema production gets.
+- *Round trip:* `upgrade head` → `downgrade base` → `upgrade head`.
+- *Stairway:* for each revision, up one, down one, up again. A broken `downgrade()` is found when it's written, not during an incident.
+- *Drift check:* `alembic check` fails when the models changed without a migration.
+- *Break it on purpose* to prove each test catches its mistake: a missing `DROP EXTENSION`, a model column without a migration, and a seed downgrade that does nothing were each caught by a different test.
+- `alembic check` doesn't compare CHECK constraints, so comparing `pg_dump --schema-only` of a `create_all` database with a migrated one covered the rest: identical.
+
+**Migrations in deploys.** Run them once, as a separate step before the new code starts (Step 9.4), not at app startup where several containers would race. Write changes that old and new code can both live with (add a nullable column first, backfill, then make it required), so a deploy never needs downtime. `upgrade head --sql` prints the SQL for review without running it.
+
+### Test yourself
+1. Why can't `create_all` add a new column to an existing table?
+2. What does the `alembic_version` table store, and how does `upgrade head` use it?
+3. Autogenerate sees `name` become `full_name`. What does it write, why is that dangerous, and what do you write instead?
+4. Why does the seed migration use `sa.table(...)` instead of importing `Tenant`?
+5. Why must you never edit a migration that has already run on another database?
+6. What does the stairway test catch that `upgrade head` alone wouldn't?
+7. Why do migrations use a sync engine while the app is async, and why can they share one URL?
+8. Why run migrations as a separate deploy step instead of when each container starts?
+9. How would you add a required column to a table that already holds rows, without downtime?
+10. Why do the migration tests use their own database instead of `support_agent_test`?

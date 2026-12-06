@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 2.2: Alembic migrations** ⏳. Next up: the backend schema is created and changed only through versioned migrations that can be applied and rolled back; the tests switch from `create_all` to the migrations.
+**Step 2.3: Logins and roles** ⏳. Next up: staff log in, get a token carrying their tenant and role, and each role only sees and does what it's allowed to.
 
 ## Planning (finished 2026-12-04)
 
@@ -35,7 +35,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | | 1.2 store-api endpoints (FastAPI on port 8001, bearer token, 4 read + 3 action endpoints, one error shape, idempotent refunds with row locks) | ✅ | 2026-12-05 |
 | | 1.3 Tests (96 pytest tests on a real `store_test` database, rollback per test, threaded race tests, 97% coverage) | ✅ | 2026-12-05 |
 | 2. Backend foundation | 2.1 FastAPI app and database models (async SQLAlchemy, 7 tenant-scoped tables, automatic tenant filter, live/ready health checks, worker entry point, 42 tests) | ✅ | 2026-12-05 |
-| | 2.2 Alembic migrations | ⏳ | |
+| | 2.2 Alembic migrations (sync `env.py`, 3 revisions: pgvector, 7 tables, `demo-store` tenant; tests built from migrations, stairway and drift tests, 49 tests) | ✅ | 2026-12-06 |
 | | 2.3 Logins and roles | ⏳ | |
 | 3. First agent | 3.1 Tool calling with the raw OpenAI API | ⏳ | |
 | | 3.2 The same agent in LangGraph | ⏳ | |

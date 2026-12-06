@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # Log every SQL statement (handy while learning; noisy otherwise).
     sql_echo: bool = False
 
+    # Where the version 1 tenant's store lives. Read once, when the seed migration runs.
+    store_api_url: str = "http://127.0.0.1:8001"
+
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.
     api_port: int = 8002

@@ -56,6 +56,12 @@ Start the mock store's HTTP API (needs `STORE_API_TOKEN` in `.env`; docs at http
 cd store_api && uv run store-api
 ```
 
+Create or update the support backend's database schema (safe to repeat; run after every pull):
+
+```bash
+cd backend && uv run alembic upgrade head
+```
+
 Start the support backend (docs at http://127.0.0.1:8002/docs) or check the worker:
 
 ```bash

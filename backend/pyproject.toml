@@ -5,6 +5,7 @@ description = "Support backend: the api and the worker share this one package (D
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.20.1",
     "fastapi>=0.165.2",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.4",

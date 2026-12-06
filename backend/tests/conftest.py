@@ -1,8 +1,9 @@
 """Shared fixtures, following store_api's pattern (D-024).
 
 - A real Postgres database, `support_agent_test`, next to the dev `support_agent` database.
-- Tables come from the models with create_all here; from Step 2.2 the tests will build the
-  schema with the Alembic migrations instead.
+- The schema is built by the Alembic migrations (`upgrade head`), exactly as in dev and
+  production, so the tests also prove the migrations work. It includes the seeded
+  version 1 tenant.
 - Each test runs inside an outer transaction that is rolled back afterwards; commits made
   by the code under test become savepoints inside it.
 - Async tests run on the Selector event loop: psycopg's async mode can't use Windows'
@@ -13,10 +14,13 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -27,7 +31,6 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from support_agent.config import settings
-from support_agent.db.base import Base
 from support_agent.db.models import (
     Conversation,
     Customer,
@@ -45,9 +48,20 @@ def anyio_backend() -> tuple[str, dict[str, Any]]:
     return "asyncio", {"loop_factory": asyncio.SelectorEventLoop}
 
 
-def database_url_for_tests() -> str:
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+def database_url_for_tests(suffix: str = "_test") -> str:
+    """The dev database's URL with a suffix: support_agent -> support_agent_test."""
     url = make_url(settings.database_url)
-    return url.set(database=f"{url.database}_test").render_as_string(hide_password=False)
+    return url.set(database=f"{url.database}{suffix}").render_as_string(hide_password=False)
+
+
+def alembic_config(url: str) -> Config:
+    """backend/alembic.ini, pointed at `url` instead of DATABASE_URL (see migrations/env.py)."""
+    cfg = Config(BACKEND_DIR / "alembic.ini")
+    cfg.attributes["database_url"] = url
+    return cfg
 
 
 def ensure_database(url: str) -> None:
@@ -63,18 +77,34 @@ def ensure_database(url: str) -> None:
             conn.execute(f'CREATE DATABASE "{u.database}"')
 
 
+def wipe_database(url: str) -> None:
+    """Empty the database completely: tables, alembic_version and the vector extension.
+
+    Dropping the whole schema (not `downgrade base`) also clears a database left half-built
+    by a crashed run, or one whose tables were made some other way.
+    """
+    u = make_url(url)
+    assert (u.database or "").endswith("_test"), url  # never wipe a real database
+    ensure_database(url)
+    with psycopg.connect(
+        host=u.host, port=u.port, user=u.username, password=u.password, dbname=u.database,
+        autocommit=True,
+    ) as conn:  # fmt: skip
+        conn.execute("DROP SCHEMA public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+
+
 @pytest.fixture(scope="session")
 async def engine() -> AsyncIterator[AsyncEngine]:
     url = database_url_for_tests()
-    assert (make_url(url).database or "").endswith("_test"), url  # never drop a real database
     try:
-        ensure_database(url)
+        wipe_database(url)
     except psycopg.OperationalError as exc:
         pytest.exit(f"Postgres not reachable; run `docker compose up -d` first.\n{exc}")
+    # The real migrations, the same way `alembic upgrade head` runs them in dev. Sync is
+    # fine here: it finishes before any test starts.
+    command.upgrade(alembic_config(url), "head")
     test_engine = create_async_engine(url)
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
     yield test_engine
     await test_engine.dispose()
 
