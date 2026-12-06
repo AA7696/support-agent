@@ -6,20 +6,27 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import FastAPI
 
-from support_agent.api import health
+from support_agent.api import auth, conversations, health
+from support_agent.api.deps import jwt_secret
+from support_agent.api.errors import register_error_handlers
 from support_agent.config import settings
 from support_agent.db.session import engine
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Refuse to start without a proper signing secret, rather than fail on the first login.
+    jwt_secret()
     yield
     await engine.dispose()  # close pooled connections cleanly on shutdown
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Support Agent API", version="0.1.0", lifespan=lifespan)
+    register_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(auth.router)
+    app.include_router(conversations.router)
     return app
 
 

@@ -14,13 +14,17 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi import Depends
+from httpx2 import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -30,6 +34,10 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from support_agent.api.app import create_app
+from support_agent.api.deps import get_session_factory, require
+from support_agent.auth.passwords import hash_password
+from support_agent.auth.permissions import Permission
 from support_agent.config import settings
 from support_agent.db.models import (
     Conversation,
@@ -187,3 +195,78 @@ async def two_tenants(sessions: async_sessionmaker[AsyncSession]) -> TwoTenants:
 @pytest.fixture
 def new_id() -> Callable[[], uuid.UUID]:
     return uuid.uuid4
+
+
+# --- Logins (Step 2.3) -------------------------------------------------------------
+
+TEST_JWT_SECRET = "test-only-jwt-secret-at-least-32-characters-long"
+PASSWORD = "correct horse battery staple"
+
+
+@cache
+def password_hash() -> str:
+    """Hashed once per run: Argon2 is slow on purpose, and every staff user shares it."""
+    return hash_password(PASSWORD)
+
+
+@dataclass
+class Staff:
+    """Shop-a has one user per role; shop-b has an agent. Everyone's password is PASSWORD."""
+
+    tenants: TwoTenants
+    admin_a: User
+    agent_a: User
+    viewer_a: User
+    agent_b: User
+
+
+@pytest.fixture
+async def staff(two_tenants: TwoTenants) -> Staff:
+    a, b = two_tenants.a, two_tenants.b
+    async with all_tenants_session(factory=two_tenants.sessions) as s:
+        agent_a = await s.get_one(User, a.user.id)
+        agent_b = await s.get_one(User, b.user.id)
+        agent_a.password_hash = agent_b.password_hash = password_hash()
+        admin_a, viewer_a = (
+            User(
+                tenant_id=a.tenant.id,
+                email=f"{role.value}@shop-a.example.com",
+                name=role.value.title(),
+                role=role,
+                password_hash=password_hash(),
+            )
+            for role in (UserRole.ADMIN, UserRole.VIEWER)
+        )
+        s.add_all([admin_a, viewer_a])
+        await s.commit()
+    return Staff(two_tenants, admin_a, agent_a, viewer_a, agent_b)
+
+
+@pytest.fixture
+async def api(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[AsyncClient]:
+    """The real app, on the rolled-back test sessions, with a known JWT secret.
+
+    It also has POST /test-only/approve, guarded by the approve permission: the real
+    approval endpoint arrives in Step 6.2 with the same `require(...)` on it.
+    """
+    monkeypatch.setattr(settings, "jwt_secret", SecretStr(TEST_JWT_SECRET))
+    app = create_app()
+    app.dependency_overrides[get_session_factory] = lambda: sessions
+
+    @app.post("/test-only/approve")
+    async def approve(
+        user: Annotated[User, Depends(require(Permission.APPROVE_ACTIONS))],
+    ) -> dict[str, str]:
+        return {"approved_by": user.email}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+async def login(client: AsyncClient, user: User) -> dict[str, str]:
+    """Log in as `user` and return the Authorization header to send."""
+    r = await client.post("/auth/login", json={"email": user.email, "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}

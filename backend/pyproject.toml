@@ -8,7 +8,9 @@ dependencies = [
     "alembic>=1.20.1",
     "fastapi>=0.165.2",
     "psycopg[binary]>=3.3.9",
+    "pwdlib[argon2]>=0.4.2",
     "pydantic-settings>=2.16.4",
+    "pyjwt>=2.15.1",
     "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn>=0.55.0",
 ]
@@ -18,6 +20,8 @@ dependencies = [
 support-api = "support_agent.api.app:main"
 # `uv run support-worker` runs the queue worker (a startup check until Step 5.1)
 support-worker = "support_agent.worker.main:main"
+# `uv run support-create-user --email ... --name ... --role admin|agent|viewer`
+support-create-user = "support_agent.auth.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.10.0,<0.11.0"]
@@ -54,3 +58,6 @@ addopts = "-ra --cov=support_agent --cov-report=term-missing"
 
 [tool.coverage.run]
 branch = true
+# SQLAlchemy's async layer switches between greenlets; without this, coverage loses track
+# of code that resumes after an `await` inside a request and reports it as never run.
+concurrency = ["greenlet", "thread"]

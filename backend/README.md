@@ -6,6 +6,7 @@ the same settings, models and database code (D-015).
 ```bash
 uv sync                  # install dependencies from uv.lock
 uv run alembic upgrade head   # create / update the database schema (run after every pull)
+uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
 uv run support-worker    # worker process (a startup check until Step 5.1)
 uv run pytest            # tests + coverage (uses a separate support_agent_test database)
@@ -25,7 +26,8 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
-| `support_agent/api/` | FastAPI app, health checks (`/health/live`, `/health/ready`) |
+| `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
+| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |
 | `alembic.ini`, `migrations/` | Alembic: the only way the schema is created or changed |
 
@@ -37,6 +39,34 @@ loads, bulk updates and deletes included), new rows get the tenant stamped on th
 writing another tenant's rows raises `TenantError`. A session with no tenant can't touch
 tenant tables. `all_tenants_session()` is only for login lookups and admin scripts.
 Raw SQL (`text(...)`) bypasses the filter: don't use it on tenant tables.
+
+## Logins and roles
+
+Staff log in with `POST /auth/login` (`{"email", "password"}`) and get a JWT, valid for
+`JWT_EXPIRES_MINUTES`. They send it as `Authorization: Bearer <token>`; in `/docs`, use the
+**Authorize** button. The api refuses to start without a `JWT_SECRET` of 32+ characters.
+
+- Passwords are stored as Argon2id hashes, never as text. Every failed login gets the same
+  401 `invalid_credentials`.
+- The token carries the user id and **tenant id**; every request opens a session for that
+  tenant, so another tenant's rows can't be seen even by guessing ids (404, not 403).
+- The user is read from the database on every request: deactivating or demoting someone
+  takes effect immediately, not when their token expires.
+- Routes ask for a permission, never a role: `Depends(require(Permission.APPROVE_ACTIONS))`.
+
+| Permission | admin | agent | viewer |
+|---|---|---|---|
+| `conversations:read` | ✅ | ✅ | ✅ |
+| `actions:approve` | ✅ | ✅ | ❌ |
+| `users:manage` | ✅ | ❌ | ❌ |
+
+Create staff with `uv run support-create-user` (tenant defaults to `demo-store`). It asks
+for the password twice without echoing it; on Windows it reads the console directly, so
+the password can't be piped in.
+
+Errors everywhere use `{"error": {"code": ..., "message": ...}}` (`not_authenticated`,
+`invalid_token`, `invalid_credentials`, `forbidden`, `conversation_not_found`,
+`invalid_request`, `not_found`, `internal_error`).
 
 ## Windows note
 

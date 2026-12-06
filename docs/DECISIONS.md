@@ -212,6 +212,30 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** Alembic's async template (works, but more code and the Windows loop fix again); keeping `create_all` for tests (faster to write, but it wouldn't test the migrations and could hide drift); raw SQL migration tools such as Flyway or dbmate (language-neutral, but no autogenerate from the models); running migrations when the app starts (simple, but containers race and a bad migration blocks startup); seeding the tenant from a script instead of a migration (more flexible, but then a fresh database isn't usable until someone remembers to run it).
 - **Known trade-off:** the seed migration imports `support_agent.config` for `STORE_API_URL`. If that setting is ever renamed, the old migration must keep working (read the environment directly instead).
 
+## D-027 Staff logins: Argon2id passwords, short-lived JWTs, permission-based roles
+- **Status:** Accepted, 2026-12-06 (built in Step 2.3)
+- **Decision:**
+  - **Passwords:** Argon2id through pwdlib's recommended settings. 12 to 1024 characters, no composition rules (NIST SP 800-63B). Old hashes are upgraded on login (`verify_and_update`). Logins with an unknown email still run one hash, so timing doesn't reveal which emails exist.
+  - **Login:** `POST /auth/login` with JSON `{email, password}`. Emails are trimmed and lowercased. Unknown email, wrong password, disabled account and account without a password all get the same 401 `invalid_credentials`.
+  - **Token:** a JWT signed with HS256 (PyJWT), valid `JWT_EXPIRES_MINUTES` (60). Claims `sub` (user id), `tid` (tenant id), `role`, `aud="staff"`, `iat`, `exp`. Decoding accepts only HS256, requires every claim and checks the audience. No refresh tokens yet.
+  - **Secret:** `JWT_SECRET` from the environment, no default; the api refuses to start unless it has at least 32 characters.
+  - **Transport:** `Authorization: Bearer <token>` (Swagger's Authorize button works). Cookie vs header for the dashboard is open question O-8.
+  - **Every request:** the token's `tid` opens `tenant_session(tid)`; the user is then loaded in that session and must be active. Access checks use the database's current role, not the token's, so deactivating or demoting someone takes effect at once.
+  - **Roles:** routes ask for a permission with `Depends(require(Permission.X))`; one table maps roles to permissions (viewer: read conversations; agent: + approve actions; admin: everything).
+  - **Errors:** the store_api shape `{"error": {"code", "message"}}`, also for FastAPI's own 404/405/422 and unexpected 500s. 401 (`not_authenticated`, `invalid_token`, `invalid_credentials`) carries `WWW-Authenticate: Bearer`; 403 is `forbidden`. Another tenant's conversation is 404, the same as a missing one.
+  - **First routes:** `GET /auth/me` (includes the user's permissions, for the dashboard), `GET /conversations`, `GET /conversations/{id}`.
+  - **Creating staff:** the `support-create-user` command (password asked twice, never echoed; tenant defaults to `demo-store`). No user-management API yet.
+  - **Approvals:** the real approve endpoint is Step 6.2; until then a test-only route proves `require(Permission.APPROVE_ACTIONS)` refuses viewers.
+- **Why:**
+  - **Argon2id:** memory-hard, the current OWASP first choice; pwdlib is what FastAPI's docs use, while passlib is unmaintained.
+  - **JWT with a database check:** the token carries the tenant without a session store, and the per-request user lookup (one primary-key read) fixes JWT's weakness of not being revocable for deactivated or demoted users.
+  - **Audience claim:** customer chat may get tokens later (O-5); with a different audience one can never pass as a staff token.
+  - **Permissions instead of role checks:** changing who may do what is one edit to one table.
+  - **Identical failures and 404 for other tenants:** responses don't reveal which emails or ids exist.
+  - **CLI for users:** solves "who creates the first admin" without an unprotected endpoint.
+- **Alternatives:** bcrypt (fine, older, 72-byte limit); opaque session ids in Redis or Postgres (revocable by design, but a store lookup on every request and more to build); refresh tokens (for long sessions; consider in Phase 7); RS256 key pairs (only needed when other services verify tokens); an OAuth2 password form for login (Swagger-native, but form-encoded); an admin `POST /users` API (Phase 7, with the user-management screen); a managed identity provider such as Cognito or Auth0 (less to build, less to learn, external dependency).
+- **Not yet:** login rate limiting and lockout (Step 6.3, with Redis); multi-factor authentication; password reset.
+
 ---
 
 ## Open questions
@@ -222,3 +246,4 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **O-5 Customer identity:** logged-in customers, or guest chat checked by order number plus email.
 - ~~O-7 Multi-tenancy~~: decided, see D-018.
 - **O-6 Dashboard:** escalation queue, AI-drafted replies, how much of the trace to show, store page, notifications. Decide in Phase 7.
+- **O-8 Dashboard token transport:** keep the Bearer header, or move to an httpOnly cookie (safer against XSS, and the browser's `EventSource` for SSE can't send headers; needs CSRF protection). Decide in Phase 7.

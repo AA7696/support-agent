@@ -6,6 +6,7 @@ Nothing secret has a default here: secrets come only from the environment.
 
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # support_agent/config.py -> parents[2] is the repo root, where .env lives.
@@ -25,6 +26,12 @@ class Settings(BaseSettings):
 
     # Where the version 1 tenant's store lives. Read once, when the seed migration runs.
     store_api_url: str = "http://127.0.0.1:8001"
+
+    # Signs and checks login tokens (HS256). No default on purpose: the API refuses to start
+    # without one (see api/app.py). At least 32 characters: HS256 needs a 256-bit key.
+    jwt_secret: SecretStr | None = None
+    # How long a login token stays valid. Short, because a JWT can't be taken back early.
+    jwt_expires_minutes: int = 60
 
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.

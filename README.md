@@ -62,7 +62,13 @@ Create or update the support backend's database schema (safe to repeat; run afte
 cd backend && uv run alembic upgrade head
 ```
 
-Start the support backend (docs at http://127.0.0.1:8002/docs) or check the worker:
+Create a staff login for the dashboard and the API (asks for a password, 12+ characters):
+
+```bash
+cd backend && uv run support-create-user --email you@example.com --name "You" --role admin
+```
+
+Start the support backend (needs `JWT_SECRET` in `.env`; docs at http://127.0.0.1:8002/docs) or check the worker:
 
 ```bash
 cd backend && uv run support-api

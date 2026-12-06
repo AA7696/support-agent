@@ -448,3 +448,50 @@ Every error carries a stable machine-readable `code` (for program logic) and a `
 8. Why run migrations as a separate deploy step instead of when each container starts?
 9. How would you add a required column to a table that already holds rows, without downtime?
 10. Why do the migration tests use their own database instead of `support_agent_test`?
+
+---
+
+## Step 2.3: Logins and roles
+
+**What was built:** staff log in with email and password and get a token; the token's tenant sets the query filter, and each role may only use the endpoints its permissions allow.
+
+**Password hashing.** Store a one-way hash, never the password. At login, hash what was typed and compare.
+- *Salt:* a random value per password, so equal passwords give different hashes and precomputed tables are useless.
+- *Slow on purpose:* Argon2id costs ~50 ms and a lot of memory per guess: nothing for one login, years for a billion guesses. Fast hashes (SHA-256) are the wrong tool.
+- *Hashing is not encryption:* there's no key that turns a hash back into the password.
+- *Rehash on login:* when the hash settings get stronger, `verify_and_update` returns a new hash to save, so stored hashes upgrade over time.
+
+**Don't leak who has an account.** Unknown email, wrong password and disabled account get the same answer, and an unknown email still runs one hash so the response time is the same too. Another tenant's conversation answers 404, exactly like one that doesn't exist.
+
+**JWT.** `header.payload.signature`, each part base64.
+- The payload is *readable by anyone*, so it holds ids, never secrets. It *can't be changed* without the secret: one edited character breaks the signature.
+- Always pin the algorithm (`algorithms=["HS256"]`): accepting the header's choice allows `"alg": "none"` tokens.
+- `aud` (audience) says who the token is for, so a token for one purpose can't be used for another.
+- A JWT can't be revoked before `exp`. Keep it short-lived, and re-read the user on every request so deactivation and demotion take effect at once.
+
+**401 vs 403.** 401: we don't know who you are (no token, bad token, disabled account), sent with `WWW-Authenticate: Bearer`. 403: we know who you are and your role can't do this.
+
+**RBAC with permissions.** Routes ask for a permission (`require(Permission.APPROVE_ACTIONS)`), and one table maps roles to permissions. Changing who may do what is one edit, not a hunt through routes.
+
+**FastAPI dependency chains.** A dependency can depend on others: header → `get_claims` → `get_db` (tenant session) → `get_current_user` → `require(...)`. Each runs once per request, so the route and the user check share one session. Any link can stop the request with an error before the route runs.
+
+**Secrets at startup.** Refuse to start with a missing or short `JWT_SECRET` rather than fail at the first login, or worse, run with a guessable key.
+
+**Testing auth.** Test every way in: right and wrong passwords, expired, edited, unsigned and wrong-audience tokens, each role on a guarded route, deactivation and demotion mid-token, and cross-tenant reads over real HTTP. Then break each rule on purpose and check a test fails.
+
+**Two tooling lessons.**
+- Coverage needs `concurrency = ["greenlet", "thread"]` with async SQLAlchemy, or code that resumes after an `await` inside a request is reported as never run.
+- On Windows, `getpass` reads the console directly, so a password can't be piped into the CLI.
+
+### Test yourself
+1. Why store a hash instead of the password, and why should the hash function be slow?
+2. What does a salt protect against?
+3. Why does a login with an unknown email still hash a password?
+4. Anyone can read a JWT's payload. Why can't they change it, and what must never go in it?
+5. What is the `"alg": "none"` attack and how does `algorithms=["HS256"]` stop it?
+6. What does the `aud` claim protect against in this project?
+7. A user is deactivated with 40 minutes left on their token. Why can't they use it?
+8. When do you answer 401 and when 403?
+9. Why do routes ask for a permission rather than checking the role?
+10. Why is another tenant's conversation a 404 and not a 403?
+11. Why does the api check `JWT_SECRET` at startup instead of at the first login?
