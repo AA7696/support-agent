@@ -84,11 +84,24 @@ class ReplyEvent(BaseModel):
     at: datetime = Field(default_factory=now)
 
 
-Event = Annotated[RunEvent | StepEvent | ReplyEvent, Field(discriminator="type")]
-event_adapter: TypeAdapter[RunEvent | StepEvent | ReplyEvent] = TypeAdapter(Event)
+class FlagEvent(BaseModel):
+    """The customer's message was flagged as suspicious (Step 6.3), for staff to look at.
+    `reason` is triage's sentence or the known phrase that matched."""
+
+    type: Literal["flag"] = "flag"
+    run_id: uuid.UUID
+    message_id: uuid.UUID
+    reason: str
+    at: datetime = Field(default_factory=now)
+
+
+Event = Annotated[RunEvent | StepEvent | ReplyEvent | FlagEvent, Field(discriminator="type")]
+event_adapter: TypeAdapter[RunEvent | StepEvent | ReplyEvent | FlagEvent] = TypeAdapter(Event)
 
 # What the graph calls after each node finishes: (agent label, node name).
 StepCallback = Callable[[str, str], Awaitable[None]]
+# What the graph calls when triage flags the message as suspicious (Step 6.3): the reason.
+FlagCallback = Callable[[str], Awaitable[None]]
 
 
 def agent_label(namespace: str | tuple[str, ...]) -> str:

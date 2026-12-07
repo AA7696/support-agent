@@ -20,7 +20,7 @@ from support_agent.api import deps
 from support_agent.db.models import AgentRun, AgentRunStatus
 from support_agent.queue import Job, SqsQueue, sqs_client
 from support_agent.worker.jobs import JobHandler
-from tests.conftest import Staff, TwoTenants, login
+from tests.conftest import Staff, TwoTenants, customer_headers, login
 from tests.test_worker_jobs import FakeAgents, answered, queued_run
 
 pytestmark = pytest.mark.anyio
@@ -125,11 +125,11 @@ async def test_from_post_to_reply_through_the_real_queue(
     monkeypatch.setattr(deps, "default_queue", lambda: queues.main)
     a = staff.tenants.a
     body: dict[str, Any] = {
-        "customer_email": a.customer.email,
         "conversation_id": str(a.conversation.id),
         "content": "Where is ORD-10002?",
     }
-    accepted = await api.post("/public/shop-a/messages", json=body)
+    headers = customer_headers(a.customer.email)
+    accepted = await api.post("/public/shop-a/messages", json=body, headers=headers)
     assert accepted.status_code == 202
 
     [received] = await queues.main.receive(wait_seconds=2)

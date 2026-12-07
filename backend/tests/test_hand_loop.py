@@ -375,6 +375,7 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
         supervisor: Any,
         *,
         policy: Any,
+        flag: Any,
     ) -> None:
         seen.update(
             question=args.question,

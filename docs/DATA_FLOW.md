@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 6.2 (Human approval with pause and resume), 2026-12-07.
+**Last updated:** after Step 6.3 (Identity checks and prompt-injection defences), 2026-12-08.
 
 ---
 
@@ -14,10 +14,12 @@ Legend: solid arrow = built and used · dashed arrow = planned (the step that ad
 
 A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. Every tool call passes the policy engine first, which reads the tenant's rules from the `policies` table, asks the store for the facts behind a cancel or a refund, and writes each decision to `tool_calls`. An action that needs a person pauses the run (its state stays in the checkpoints) and opens a row in `approvals`; staff decide through support-api, which queues the run again, and the worker resumes it from the pause. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
+Since Step 6.3 a message needs a customer token signed by the shop's site; the customer's email comes from it, and the policy engine refuses any order that isn't theirs. Triage flags messages that try to instruct the agents: the flag is saved on the message, published as an event, and makes every action in that run wait for a person.
+
 ```mermaid
 flowchart LR
     subgraph people[People]
-        cust["Customer<br/>(curl today; chat widget 7.1)"]
+        cust["Customer<br/>(curl + support-customer-token today;<br/>chat widget 7.1)"]
         dev["Developer at the terminal"]
         staff["Support staff<br/>(curl / Swagger UI today;<br/>dashboard 7.2)"]
     end
@@ -49,11 +51,11 @@ flowchart LR
 
     redis["Redis<br/>one stream per conversation<br/>tenant:{t}:conversation:{c}:events"]
 
-    cust -->|"POST /public/{slug}/messages"| api
+    cust -->|"POST /public/{slug}/messages<br/>Bearer customer token (shop-signed)"| api
     api -->|"message + queued run"| supportdb
     api -->|"job: run id + tenant id"| sqs
     sqs -->|"long poll"| worker
-    worker -->|"claim run + tenant's rules ·<br/>save reply · one tool_calls row per decision"| supportdb
+    worker -->|"claim run + tenant's rules + customer ·<br/>save reply · flag the message ·<br/>one tool_calls row per decision"| supportdb
     worker --> agentgraph
     dev -->|question| cli --> agentgraph
     agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
@@ -62,14 +64,14 @@ flowchart LR
     gate -->|"allow, or approved / edited by a person"| tools --> client
     gate -->|needs_approval| pause
     pause -->|"open approval (pending)"| supportdb
-    gate -->|"facts for an action:<br/>shipments, payments"| client
+    gate -->|"owner of any named order ·<br/>facts for an action: shipments, payments"| client
     client -->|"GET /orders/{n}<br/>/shipments · /payments<br/>POST /cancel · /refunds (Idempotency-Key)"| sapi --> storedb
 
-    staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps<br/>GET /approvals<br/>POST /approvals/{id}/decision"| api
+    staff -->|"POST /auth/login<br/>GET /conversations (?flagged=true)<br/>GET /conversations/{id}/steps<br/>GET /approvals<br/>POST /approvals/{id}/decision"| api
     api -->|"decision (who, when, why) ·<br/>run queued again when none pending"| supportdb
     api -->|"resume job: run id + tenant id"| sqs
     api -->|"list a run's checkpoints"| ckpt
-    worker -->|"XADD: run status, steps, reply<br/>(best effort)"| redis
+    worker -->|"XADD: run status, steps, flag, reply<br/>(best effort)"| redis
     redis -->|"XREAD after Last-Event-ID"| api
     api -->|"GET /conversations/{id}/events<br/>(SSE, ping every 15 s)"| staff
     api -.->|"customer stream (7.1)"| cust
@@ -90,18 +92,26 @@ sequenceDiagram
     participant R as Redis stream
     participant S as Staff (SSE)
 
-    C->>A: POST /public/{slug}/messages (email, content)
-    A->>DB: customer, conversation, message, agent run (queued): commit
+    C->>A: POST /public/{slug}/messages (content) · Bearer customer token
+    A->>A: find tenant · check the token with the tenant's secret:<br/>HS256, aud customer, this shop, ≤ 24 h
+    A-->>C: 401 no token / invalid token · 503 no secret configured (nothing saved)
+    A->>DB: customer (email from the token), conversation, message, agent run (queued): commit
     A->>Q: send {agent_run_id, tenant_id} (after the commit)
     A-->>C: 202 Accepted (ids) · 503 if the send failed (run marked failed)
     W->>Q: receive (long poll, up to 20 s)
     Q-->>W: job (hidden from others for 300 s)
-    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned) · load the tenant's policy rules<br/>and the decisions on this run's approvals (for a resume)
+    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned) · load the tenant's policy rules,<br/>the customer's email, the message's flag and the decisions on this run's approvals (for a resume)
     W->>R: run started
     Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
     W->>G: run_routed(message, tenant's store tools, policy, thread tenant:{t}:run:{r})
     Note over G: reads the thread first: nothing saved → start with the message;<br/>pending nodes → resume from the last checkpoint (resumes + 1);<br/>finished → return the saved result
     G->>DB: checkpoint after every step (durability sync)
+    opt triage says suspicious, or a known injection phrase
+        G-->>W: on_flag(reason), before any department starts
+        W->>DB: messages.flag_reason + flagged_at (an existing flag is kept)
+        W->>R: flag (run id, message id, reason)
+        Note over W,G: every action in this run that would be allowed now needs approval (flagged_message)
+    end
     G->>DB: each tool call's decision (tool_calls, as it happens)
     G-->>W: on_step(agent, node) as each node finishes
     W->>R: step (main/triage, billing/manager, billing/payments/tools …)
@@ -129,7 +139,8 @@ What the graph does with a message, from the worker or from `uv run support-agen
 
 ```mermaid
 flowchart TD
-    q["Customer message"] --> triage["<b>triage</b> (gpt-5-mini)<br/>structured output: Triage form<br/>1–3 requests, each with a category and part"]
+    q["Customer message"] --> triage["<b>triage</b> (gpt-5-mini)<br/>structured output: Triage form<br/>1–3 requests, each with a category and part<br/>+ suspicious, suspicion"]
+    triage -.-|"flag_reason(): model's suspicion<br/>or a keyword match → on_flag"| flag["⚑ flag for staff"]
     triage --> plan["<b>plan()</b><br/>group parts by department<br/>escalate on failure, confidence &lt; 0.7<br/>or no department"]
     plan -->|escalate| esc["<b>escalation</b><br/>hand-over reply"]
     plan -->|"Send(orders, parts)"| orders["<b>Orders department</b><br/>subgraph, see §4"]
@@ -181,7 +192,7 @@ The single agent of `--engine graph|hand` (label `assistant`) is offered only th
 
 ## 5. A tool call through the policy, down to the store
 
-A refund, the longest path. A read tool skips the facts (it is allowed if the agent's list has it); an unknown tool or bad arguments never reach the policy.
+A refund, the longest path. A read tool skips the action facts, but with a customer known it is still checked for ownership; an unknown tool or bad arguments never reach the policy.
 
 ```mermaid
 sequenceDiagram
@@ -196,10 +207,15 @@ sequenceDiagram
     W->>R: issue_refund({"order_number": "ORD-10008", "amount_rupees": 699, "reason": …})
     R->>R: parse arguments (amount_paise 69900, computed by code)
     R->>P: decide("billing.refund_desk", "issue_refund", args)
-    P->>C: facts: get_shipments, get_payments
+    P->>C: owner: get_order (only if this agent may use the tool and a customer is known)
+    C->>S: GET /orders/ORD-10008
+    S-->>C: customer rohan.das@example.com
+    Note over P: owner ≠ the token's customer → deny not_your_order · no such order → order_not_found<br/>owner unknown → facts_unavailable. Either way the model reads {"error": "order_not_found"}
+    P->>C: facts (own order only): get_shipments, get_payments
     C->>S: GET /orders/ORD-10008/shipments · /payments
     S-->>C: delivered 2026-12-05 · ₹1,248 refundable
     Note over P: check(rules, …): may this agent? always approve?<br/>anything left? delivered? within 30 days? ≤ ₹2,000?<br/>no facts or a crash → deny (fail closed)
+    Note over P: flagged run → an allowed action becomes needs_approval (flagged_message)
     P-->>R: allow · within_refund_rules
     R->>T: run(args)
     T->>C: create_refund(ORD-10008, 69900, reason, key "{run id}:ORD-10008")
@@ -275,14 +291,14 @@ The target flow from the planning diagram. Built parts are solid; dashed parts s
 
 ```mermaid
 flowchart LR
-    cust["Customer<br/>chat widget (7.1)"] -->|"message (curl today)"| api["support-api"]
+    cust["Customer<br/>chat widget (7.1)"] -->|"message + customer token (curl today)"| api["support-api"]
     api -->|enqueue| sqs["SQS"]
     sqs -->|job| wk["support-worker"]
     wk -->|runs| agents["Agent graph<br/>triage → departments → merge"]
     agents -->|draft| sup["supervisor<br/>accuracy, tone, policy"]
     sup -->|"retry ≤ 2"| agents
     agents -->|"every tool call"| pol["policy engine<br/>tenant's rules"]
-    pol -->|"allow"| store["store-api"]
+    pol -->|"allow (own orders only)"| store["store-api"]
     pol -->|"needs_approval: pause"| human["human approval<br/>api today · dashboard queue (7.3)"]
     human -->|"approve or edit → resume"| store
     wk -->|"reply, run status"| pg[("Postgres")]
@@ -305,3 +321,4 @@ flowchart LR
 | 5.3 | The worker publishes `run`, `step` and `reply` events to one Redis stream per conversation (best effort, after the database has them). `GET /conversations/{id}/events` streams them to staff as SSE, replaying from `Last-Event-ID` on reconnect, with a ping every 15 s. §1: Redis is no longer idle; §2 shows the publishing and the stream; §7's event arrows are now built (the dashboard and widget come in Phase 7). |
 | 6.1 | Every tool call goes through `run_tool`, which asks the policy engine first: the tenant's rules (new `policies` table) and, for an action, facts fetched from the store. Only `allow` runs the tool; each decision is a `tool_calls` row. Two actions exist now: `cancel_order` (Orders `cancellations`) and `issue_refund` (Billing `refund_desk`), sent as POSTs with an idempotency key. §1 gains the gate, §2 the rules and records, §4 the two workers, §5 is redrawn around the policy, §7's policy arrow is now built (approval stays planned for 6.2). |
 | 6.2 | `needs_approval` now pauses the run: `run_tool` asks a person through the `PausingApprover`, which opens an `approvals` row and calls `interrupt()`. The worker marks the run `waiting_approval`, the conversation `needs_approval`, posts a holding reply and deletes the job. `GET /approvals` and `POST /approvals/{id}/decision` record who decided what and why; the last decision queues the run again, and the worker resumes it with `Command(resume=…)`. §1 gains the approver, the approvals table and the staff decision path; §2 the pause outcome; new §6 shows pause → decision → resume; old §6–§7 renumbered §7–§8; §8's approval arrows are now built (the dashboard queue stays for 7.3). |
+| 6.3 | A message now needs a customer token signed by the shop's site (HS256, `aud=customer`, per-tenant secret); the customer comes from the token, and bad or missing tokens get 401 before anything is saved. The policy engine fetches the owner of any order a tool names and refuses (`not_your_order`) anything that isn't the customer's, reads included; the model sees it as `order_not_found`. Triage's `suspicious` field and a keyword backstop flag a message: the worker saves `flag_reason`, publishes a `flag` event, and every action in that run needs approval. Staff list flagged conversations with `?flagged=true`. §1 gains the token, the owner check, the flag and the filter; §2 the token check and the flag; §3 the flag; §5 the owner check; §8 the token. |

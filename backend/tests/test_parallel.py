@@ -41,13 +41,15 @@ MERGE = "You write the final reply"  # a phrase from the merge instructions
 class FixedTriage:
     """Splits every message into the given (category, part) requests."""
 
-    def __init__(self, *requests: tuple[Category, str]):
+    def __init__(self, *requests: tuple[Category, str], suspicion: str = ""):
         form = Triage(
             requests=[Request(category=c, part=p) for c, p in requests],
             urgency="normal",
             mood="calm",
             confidence=0.95,
             reason="r",
+            suspicious=bool(suspicion),
+            suspicion=suspicion,
         )
         self.turn = TriageTurn(form, input_tokens=50, output_tokens=5)
 

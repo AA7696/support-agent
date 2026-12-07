@@ -7,7 +7,8 @@ run that was cut off continues where it stopped, and each finished node is repor
 `on_step` for the live updates (Step 5.3). Every tool call is checked against the
 tenant's policy rules, with facts from the same store, and recorded (Step 6.1). An
 action that needs a person pauses the run; a resumed run carries the people's
-decisions (Step 6.2).
+decisions (Step 6.2). Only the conversation's verified customer's orders can be read or
+changed, and a flagged message makes every action wait for a person (Step 6.3).
 """
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -58,6 +59,8 @@ class GraphRunner:
                     store,
                     recorder=policy.record,
                     approver=PausingApprover(policy.approvals) if policy.approvals else None,
+                    customer=policy.customer,
+                    flag=policy.flag,
                 ),
                 max_steps=settings.agent_max_steps,
                 max_delegations=settings.manager_max_delegations,
@@ -67,4 +70,5 @@ class GraphRunner:
                 thread_id=thread_id,
                 on_step=on_step,
                 decisions=policy.decisions,
+                on_flag=policy.on_flag,
             )

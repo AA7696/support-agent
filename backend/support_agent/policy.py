@@ -18,6 +18,11 @@ Three ideas:
   store itself what was paid and when the order was delivered. The model's arguments say
   only what it wants to do, never whether it is allowed to.
 
+- **Whose order is it?** (Step 6.3) A run knows its customer from a verified token, set
+  by the api before any model runs. For every tool on an order, the policy asks the store
+  whose order it is; someone else's order is refused (`not_your_order`), and the model
+  reads exactly what it would for an order that doesn't exist.
+
 `check()` is pure (no I/O), so the rules are tested as a table of cases. `StorePolicy`
 adds the I/O around it: it fetches the facts, fails closed when it can't, and hands each
 outcome to a recorder (the worker writes it to `tool_calls`).
@@ -32,7 +37,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from support_agent.agents.store_client import StoreClient
+from support_agent.agents.store_client import OrderNotFound, StoreClient
 from support_agent.agents.store_tools import IST
 from support_agent.approvals import ApprovalDecision, ApprovalRequest, Approver
 from support_agent.db.models import PolicyDecision
@@ -49,6 +54,10 @@ ALLOW, DENY, NEEDS_APPROVAL = (
 REFUND_TOOL = "issue_refund"
 CANCEL_TOOL = "cancel_order"
 ACTION_TOOLS = frozenset({REFUND_TOOL, CANCEL_TOOL})
+
+# Rules whose refusal reads, to the model, exactly like an order that doesn't exist: a
+# customer must not learn that someone else's order number is real.
+LOOKS_NOT_FOUND = frozenset({"not_your_order", "order_not_found"})
 
 # Order statuses (store-api's) after which an order can no longer be cancelled.
 SHIPPED_STATUSES = frozenset({"shipped", "delivered"})
@@ -123,11 +132,38 @@ def check(
     args: dict[str, Any],
     facts: OrderFacts | None,
     today: date,
+    *,
+    customer: str | None = None,
+    owner: str | None = None,
+    flagged: bool = False,
 ) -> PolicyResult:
     """The decision for one tool call. Pure: same inputs, same answer, nothing fetched.
-    `facts` must be given for action tools; without them the answer is deny."""
+    `facts` must be given for action tools; without them the answer is deny.
+
+    Step 6.3: `customer` is the run's verified customer (None: no customer, as in the CLI
+    without --customer, so ownership isn't checked); `owner` is the store's customer email
+    on the order, None if it couldn't be read. `flagged`: the message was flagged as
+    suspicious, so an action that would be allowed waits for a person instead."""
     if tool not in rules.tools_by_agent.get(agent, []):
         return PolicyResult(DENY, "not_your_tool", f"The {agent} agent may not use {tool}.")
+    if customer is not None and "order_number" in args:
+        if owner is None:
+            return PolicyResult(DENY, "facts_unavailable", "The order couldn't be checked.")
+        if owner.strip().casefold() != customer.strip().casefold():
+            return PolicyResult(DENY, "not_your_order", "This order isn't the customer's.")
+    result = _check_tool(rules, tool, args, facts, today)
+    if flagged and result.decision == ALLOW and tool in ACTION_TOOLS:
+        return PolicyResult(
+            NEEDS_APPROVAL,
+            "flagged_message",
+            "This request needs a colleague's check before anything is changed.",
+        )
+    return result
+
+
+def _check_tool(
+    rules: PolicyRules, tool: str, args: dict[str, Any], facts: OrderFacts | None, today: date
+) -> PolicyResult:
     if tool in rules.always_approve:
         return PolicyResult(
             NEEDS_APPROVAL, "always_approve", f"{tool} always needs a colleague's approval."
@@ -219,8 +255,18 @@ class Policy(Protocol):
     async def record(self, call: ToolCallRecord) -> None: ...
 
 
+@dataclass
+class RunFlag:
+    """Why this run's message was flagged as suspicious (Step 6.3), or None. Shared with
+    the worker: it is set when triage flags the message (or already, on a resume), and
+    every later decision of the run reads it."""
+
+    reason: str | None = None
+
+
 class StorePolicy:
-    """A tenant's rules, with facts fetched from its store. One per run."""
+    """A tenant's rules, with facts fetched from its store. One per run. `customer` is the
+    run's verified customer email (None: ownership isn't checked)."""
 
     def __init__(
         self,
@@ -230,24 +276,51 @@ class StorePolicy:
         today: date | None = None,
         recorder: Recorder | None = None,
         approver: Approver | None = None,
+        customer: str | None = None,
+        flag: RunFlag | None = None,
     ):
         self.rules = rules
         self.store = store
         self.today = today
         self.recorder = recorder
         self.approver = approver
+        self.customer = customer
+        self.flag = flag or RunFlag()
 
     async def decide(self, agent: str, tool: str, args: BaseModel) -> PolicyResult:
         today = self.today or datetime.now(IST).date()
         values = _plain(args)
-        facts = None
-        # Fetch only when the agent may use the action at all: a denied agent learns nothing.
-        if tool in ACTION_TOOLS and tool in self.rules.tools_by_agent.get(agent, []):
+        may_use = tool in self.rules.tools_by_agent.get(agent, [])
+        number = str(values.get("order_number", "")).upper()
+        owner = None
+        # Fetch only when the agent may use the tool at all: a denied agent learns nothing.
+        if may_use and self.customer is not None and number:
             try:
-                facts = await order_facts(self.store, str(values["order_number"]).upper())
+                owner = str((await self.store.get_order(number))["customer_email"])
+            except OrderNotFound:
+                return PolicyResult(DENY, "order_not_found", f"No order {number}.")
+            except Exception:  # store down, a bug: no owner means no access
+                logger.warning("No owner for %s by %s; denying", tool, agent, exc_info=True)
+        facts = None
+        owns = self.customer is None or (
+            owner is not None and owner.casefold() == self.customer.casefold()
+        )
+        if tool in ACTION_TOOLS and may_use and owns:
+            try:
+                facts = await order_facts(self.store, number)
             except Exception:  # not found, store down, a bug: no facts means no action
                 logger.warning("No facts for %s by %s; denying", tool, agent, exc_info=True)
-        return check(self.rules, agent, tool, values, facts, today)
+        return check(
+            self.rules,
+            agent,
+            tool,
+            values,
+            facts,
+            today,
+            customer=self.customer,
+            owner=owner,
+            flagged=self.flag.reason is not None,
+        )
 
     async def ask_person(self, request: ApprovalRequest) -> ApprovalDecision | None:
         if self.approver is None:

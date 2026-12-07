@@ -92,7 +92,13 @@ class FixedTriage:
     def __init__(self, category: Category):
         request = Request(category=category, part=f"the {category} part")
         form = Triage(
-            requests=[request], urgency="normal", mood="calm", confidence=0.95, reason="r"
+            requests=[request],
+            urgency="normal",
+            mood="calm",
+            confidence=0.95,
+            reason="r",
+            suspicious=False,
+            suspicion="",
         )
         self.turn = TriageTurn(form, input_tokens=50, output_tokens=5)
 

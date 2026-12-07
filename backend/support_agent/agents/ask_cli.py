@@ -46,7 +46,7 @@ from support_agent.agents.supervisor import OpenAISupervisorModel, Review, Super
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import OpenAITriageModel, TriageModel
 from support_agent.config import settings
-from support_agent.policy import DEFAULT_RULES, Policy, StorePolicy, allowed_tools
+from support_agent.policy import DEFAULT_RULES, Policy, RunFlag, StorePolicy, allowed_tools
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -91,6 +91,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-steps", type=int, default=settings.agent_max_steps, help="default: %(default)s"
+    )
+    parser.add_argument(
+        "--customer",
+        metavar="EMAIL",
+        help="ask as this customer: only their own orders can be read or changed (Step 6.3). "
+        "Without it, ownership isn't checked",
     )
     args = parser.parse_args(argv)
     if args.question is None and not args.show_graph:
@@ -236,7 +242,13 @@ async def ask(
     supervisor_model: SupervisorModel | None = None,
     *,
     policy: Policy,
+    flag: RunFlag | None = None,
 ) -> AgentResult:
+    flag = flag or RunFlag()
+
+    async def on_flag(reason: str) -> None:
+        flag.reason = reason  # every later action of the run waits for a person
+
     if args.engine == "triage":
         if triage_model is None or manager_model is None or supervisor_model is None:
             raise ValueError("the triage engine needs triage, manager and supervisor models")
@@ -252,12 +264,17 @@ async def ask(
             max_delegations=args.max_delegations,
             max_retries=args.max_retries,
             min_confidence=args.min_confidence,
+            on_flag=on_flag,
         )
     else:
         run = run_agent_graph if args.engine == "graph" else run_agent
         result = await run(
             args.question, model=model, tools=tools, policy=policy, max_steps=args.max_steps
         )
+    if getattr(args, "customer", None) is None:
+        print("(no --customer: whose order it is wasn't checked)", file=out)
+    if flag.reason is not None:
+        print(f"⚑ flagged for staff: {flag.reason}", file=out)
     print_trace(result, out)
     return result
 
@@ -292,7 +309,8 @@ def main(argv: list[str] | None = None) -> int:
             tools = make_tools(store)
             if args.engine != "triage":  # one agent: offered only what it may use
                 tools = allowed_tools(DEFAULT_RULES, SINGLE_AGENT, tools)
-            policy = StorePolicy(DEFAULT_RULES, store)
+            flag = RunFlag()
+            policy = StorePolicy(DEFAULT_RULES, store, customer=args.customer, flag=flag)
             await ask(
                 args,
                 model,
@@ -302,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                 manager_model,
                 supervisor_model,
                 policy=policy,
+                flag=flag,
             )
 
     try:

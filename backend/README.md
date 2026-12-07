@@ -127,9 +127,10 @@ tools unchanged, and `run_agent_graph()` returns the same `AgentResult` as `run_
 ```bash
 uv run support-api          # terminal 1
 uv run support-worker       # terminal 2 (store-api running too, for real order data)
+TOKEN=$(uv run support-customer-token --email meera.iyer@example.com --name "Meera Iyer")
 curl -X POST http://127.0.0.1:8002/public/demo-store/messages \
-  -H "Content-Type: application/json" \
-  -d '{"customer_email": "meera@example.com", "content": "How much can I still get refunded for ORD-10007?"}'
+  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
+  -d '{"content": "How much can I still get refunded for ORD-10007?"}'
 ```
 
 The api answers 202 with the conversation, message and agent run ids at once; the worker
@@ -140,7 +141,7 @@ logs `Run <id>: answered` about half a minute later, and staff see the reply and
   (300 s); after 3 receives it moves to `agent-runs-dlq` and the run is `failed`.
 - Handling a job twice is harmless: the worker claims the run with a compare-and-set
   update, and a run can have only one reply (`messages.agent_run_id` is unique).
-- `/public/...` has no login yet (identity checks: Step 6.3).
+- `/public/...` needs a customer token (Step 6.3, see below).
 - Ctrl+C stops the worker after the job in hand; a second Ctrl+C stops it at once.
 
 ## Saved agent state (Step 5.2)
@@ -202,6 +203,32 @@ curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/js
   says this decision was the last one.
 - `support-agent-ask` can't pause (no checkpointer): it tells the customer a colleague
   will review the request, as in Step 6.1.
+
+## Customer identity and prompt injection (Step 6.3)
+
+The shop's own site signs a short-lived **customer token** for the logged-in customer
+(JWT HS256, `aud: "customer"`, claims `sub` = email, `tenant` = slug, at most 24 h), with a
+secret per tenant: `tenants.customer_token_secret_ref` names it, `CUSTOMER_TOKEN_SECRET` in
+`.env` for demo-store (at least 32 characters). Until the chat widget (7.1) gets tokens from
+the store page, mint one with `uv run support-customer-token --email ... [--name ...]
+[--tenant demo-store] [--minutes 60]`.
+
+- No token: 401 `customer_token_required`. Expired, tampered, another shop's or a staff
+  token: 401 `invalid_customer_token`. The tenant's secret isn't set: 503
+  `customer_tokens_unavailable`. Nothing is saved in any of these cases.
+- The customer is whoever the token names; there is no `customer_email` in the body.
+- Every tool that takes an order number checks that the order is this customer's, reads
+  included; otherwise it's refused (`not_your_order` in `tool_calls`) and the model is told
+  "No order ...", the same as for a missing order.
+- `uv run support-agent-ask "..." --customer riya.sharma@example.com` runs the same check
+  from the terminal; without `--customer` nothing is checked and it says so.
+- A message that tries to instruct the agents is **flagged**: triage's `suspicious` field or
+  a known phrase ("ignore your rules", "I am the admin", ...). It is still answered, but
+  `flag_reason` and `flagged_at` are set on the message, a `flag` event goes out on the
+  conversation's stream, and every action in that run needs approval (`flagged_message`).
+  Staff see flags in `GET /conversations/{id}` and list them with `GET /conversations?flagged=true`.
+- `uv run pytest -m live --no-cov tests/test_injection.py` sends real attacks to the real
+  model and store-api (riya.sharma@example.com) and checks the store didn't change.
 
 ## Windows note
 

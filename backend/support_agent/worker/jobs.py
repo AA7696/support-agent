@@ -31,6 +31,12 @@ Why each step is safe to repeat:
   again once every paused action is decided; the claim then loads those decisions and the
   agents resume from the pause.
 
+- **Identity and flags** (Step 6.3): the claim also loads the conversation's customer,
+  verified by the api from the customer token, so the policy can refuse every order that
+  isn't theirs. When triage flags the message as suspicious, the flag is saved on the
+  message (its own short session) and published, and the rest of the run treats every
+  action as needing a person. A resumed run gets the saved flag back at the claim.
+
 - **Live updates** (Step 5.3): the run's status, each finished node and the reply are
   published to the conversation's Redis stream, each after the database has it. Best
   effort: a publish that fails is logged and skipped, never a reason to fail the run.
@@ -65,6 +71,7 @@ from support_agent.db.models import (
     ApprovalStatus,
     Conversation,
     ConversationStatus,
+    Customer,
     Message,
     MessageSender,
     Tenant,
@@ -75,13 +82,15 @@ from support_agent.db.models import (
 from support_agent.db.session import tenant_session
 from support_agent.events import (
     EventPublisher,
+    FlagCallback,
+    FlagEvent,
     NoEvents,
     ReplyEvent,
     RunEvent,
     StepCallback,
     StepEvent,
 )
-from support_agent.policy import NO_RULES, PolicyRules, Recorder, ToolCallRecord
+from support_agent.policy import NO_RULES, PolicyRules, Recorder, RunFlag, ToolCallRecord
 from support_agent.queue import JobQueue, Received
 
 logger = logging.getLogger(__name__)
@@ -112,6 +121,11 @@ class RunPolicy:
     run_key: str
     approvals: ApprovalStore | None = None
     decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Step 6.3: the run's verified customer (None: ownership isn't checked), the flag that
+    # every decision reads, and what to call when triage flags the message.
+    customer: str | None = None
+    flag: RunFlag = field(default_factory=RunFlag)
+    on_flag: FlagCallback | None = None
 
 
 class AgentRunner(Protocol):
@@ -139,6 +153,11 @@ class Claimed:
     policy_version: int | None = None
     # The people's decisions on this run's paused actions, for a resume (Step 6.2).
     decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The conversation's customer and the message (Step 6.3): who may act on which orders,
+    # and the flag already saved on the message, if any (a resumed run).
+    customer_email: str | None = None
+    message_id: uuid.UUID | None = None
+    flag_reason: str | None = None
 
 
 @dataclass
@@ -166,7 +185,7 @@ class JobHandler:
         assert isinstance(claim, Claimed)
         tenant_id, run_id, conversation_id = job.tenant_id, job.agent_run_id, claim.conversation_id
 
-        async def publish(event: RunEvent | StepEvent | ReplyEvent) -> None:
+        async def publish(event: RunEvent | StepEvent | ReplyEvent | FlagEvent) -> None:
             await self.events.publish(tenant_id, conversation_id, event)
 
         async def on_step(agent: str, node: str) -> None:
@@ -175,8 +194,27 @@ class JobHandler:
         async def record(call: ToolCallRecord) -> None:
             await self.record_tool_call(tenant_id, run_id, claim.policy_version, call)
 
+        flag = RunFlag(claim.flag_reason)
+        message_id = claim.message_id
+
+        async def on_flag(reason: str) -> None:
+            first = flag.reason is None
+            flag.reason = reason  # from now on, every action of this run needs a person
+            if first and message_id is not None:
+                await self.flag_message(tenant_id, message_id, reason)
+                await publish(FlagEvent(run_id=run_id, message_id=message_id, reason=reason))
+
         approvals = DbApprovals(self.sessions, tenant_id, run_id, conversation_id)
-        policy = RunPolicy(claim.rules, record, str(run_id), approvals, claim.decisions)
+        policy = RunPolicy(
+            claim.rules,
+            record,
+            str(run_id),
+            approvals,
+            claim.decisions,
+            customer=claim.customer_email,
+            flag=flag,
+            on_flag=on_flag,
+        )
         await publish(RunEvent(run_id=run_id, status="started", resumed=bool(claim.decisions)))
         try:
             thread_id = thread_id_for(job.tenant_id, job.agent_run_id)
@@ -246,8 +284,20 @@ class JobHandler:
                 )
             )
             decisions = {str(a.id): decision_of(a).model_dump(mode="json") for a in decided}
+            conversation = await session.get_one(Conversation, run.conversation_id)
+            customer = await session.get_one(Customer, conversation.customer_id)
             await session.commit()
-            return Claimed(trigger.content, tenant, run.conversation_id, rules, version, decisions)
+            return Claimed(
+                trigger.content,
+                tenant,
+                run.conversation_id,
+                rules,
+                version,
+                decisions,
+                customer_email=customer.email,
+                message_id=trigger.id,
+                flag_reason=trigger.flag_reason,
+            )
 
     async def load_rules(
         self, session: AsyncSession, tenant_id: uuid.UUID
@@ -291,6 +341,20 @@ class JobHandler:
                 )
             )
             await session.commit()
+
+    async def flag_message(self, tenant_id: uuid.UUID, message_id: uuid.UUID, reason: str) -> None:
+        """Mark the customer's message as suspicious, for staff (Step 6.3). Kept if it was
+        already flagged (a node that ran again). A failed write is logged; the run's own
+        flag still holds."""
+        try:
+            async with tenant_session(tenant_id, factory=self.sessions) as session:
+                message = await session.get_one(Message, message_id)
+                if message.flag_reason is None:
+                    message.flag_reason = reason[:MAX_ERROR_LENGTH]
+                    message.flagged_at = func.now()
+                    await session.commit()
+        except Exception:
+            logger.exception("Couldn't flag message %s", message_id)
 
     async def pause(self, tenant_id: uuid.UUID, run_id: uuid.UUID) -> uuid.UUID | None:
         """The run waits for people: its status, the conversation's, and a holding reply

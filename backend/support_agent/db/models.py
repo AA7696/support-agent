@@ -25,6 +25,10 @@ from support_agent.db.base import (
     status_column,
 )
 
+# The version 1 tenant's customer-token secret reference (Step 6.3), and every new
+# tenant's until it gets its own.
+DEFAULT_CUSTOMER_SECRET_REF = "CUSTOMER_TOKEN_SECRET"
+
 # --- Allowed values -------------------------------------------------------------
 
 
@@ -91,6 +95,11 @@ class Tenant(UUIDPrimaryKey, CreatedAt, Base):
     # so a database dump or SQL injection can't reveal store credentials.
     store_api_url: Mapped[str] = mapped_column(String(300))
     store_api_token_ref: Mapped[str] = mapped_column(String(200))
+    # Customers prove who they are with a token the store's own site signs (Step 6.3).
+    # Like the store token, only a reference to the signing secret is stored (D-030).
+    customer_token_secret_ref: Mapped[str] = mapped_column(
+        String(200), default=DEFAULT_CUSTOMER_SECRET_REF, server_default=DEFAULT_CUSTOMER_SECRET_REF
+    )
 
 
 class User(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
@@ -160,6 +169,10 @@ class Message(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     agent_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("agent_runs.id", use_alter=True), unique=True
     )
+    # A customer message that looked like an attempt to manipulate the agents (Step 6.3):
+    # why, and when it was flagged. For staff; it never decides anything by itself.
+    flag_reason: Mapped[str | None] = mapped_column(Text)
+    flagged_at: Mapped[datetime | None]
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 

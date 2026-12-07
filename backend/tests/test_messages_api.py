@@ -4,8 +4,10 @@ The queue here is the in-memory fake: these tests are about what the route write
 sends. tests/test_queue_sqs.py covers the real ElasticMQ."""
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import jwt
 import pytest
 from httpx2 import AsyncClient
 from sqlalchemy import select
@@ -21,7 +23,7 @@ from support_agent.db.models import (
     MessageSender,
 )
 from support_agent.queue import Job
-from tests.conftest import Staff, TwoTenants, login
+from tests.conftest import TEST_CUSTOMER_SECRET, Staff, TwoTenants, customer_headers, login
 from tests.fake_queue import FakeQueue
 
 pytestmark = pytest.mark.anyio
@@ -37,7 +39,13 @@ def queue(monkeypatch: pytest.MonkeyPatch) -> FakeQueue:
 
 
 async def post(api: AsyncClient, body: dict[str, Any], slug: str = "shop-a") -> Any:
-    return await api.post(f"/public/{slug}/messages", json=body)
+    """Post as the customer `body` names: their email and name go into a signed customer
+    token (Step 6.3), the rest is the body."""
+    body = dict(body)
+    email, name = body.pop("customer_email"), body.pop("customer_name", None)
+    return await api.post(
+        f"/public/{slug}/messages", json=body, headers=customer_headers(email, slug, name)
+    )
 
 
 async def test_a_new_message_is_saved_queued_and_accepted(
@@ -107,9 +115,7 @@ async def test_an_unknown_store_is_404(api: AsyncClient, queue: FakeQueue) -> No
     assert (r.status_code, r.json()["error"]["code"]) == (404, "tenant_not_found")
 
 
-@pytest.mark.parametrize(
-    "bad", [{"customer_email": "not-an-email"}, {"content": ""}, {"content": "x" * 4001}]
-)
+@pytest.mark.parametrize("bad", [{"content": ""}, {"content": "x" * 4001}])
 async def test_a_bad_body_is_422(api: AsyncClient, queue: FakeQueue, bad: dict[str, Any]) -> None:
     assert (await post(api, NEW | bad)).status_code == 422
 
@@ -183,3 +189,98 @@ async def test_staff_see_the_run_on_the_conversation(
         accepted["message_id"],
     )
     assert (run["started_at"], run["finished_at"], run["error"]) == (None, None, None)
+
+
+# --- Who is writing: the customer token (Step 6.3) ---------------------------------------
+
+
+def token_for(email: str = "arjun@example.com", **overrides: Any) -> str:
+    """A customer token with any claim changed or the secret swapped."""
+    secret = overrides.pop("secret", TEST_CUSTOMER_SECRET)
+    now = datetime.now(UTC)
+    payload: dict[str, Any] = {
+        "sub": email,
+        "tenant": "shop-a",
+        "aud": "customer",
+        "iat": now,
+        "exp": now + timedelta(minutes=5),
+    } | overrides
+    return jwt.encode({k: v for k, v in payload.items() if v is not None}, secret, "HS256")
+
+
+async def post_with(api: AsyncClient, authorization: str | None) -> Any:
+    headers = {"Authorization": authorization} if authorization else {}
+    return await api.post("/public/shop-a/messages", json={"content": "Hi"}, headers=headers)
+
+
+async def test_the_customer_comes_from_the_token_not_the_body(
+    api: AsyncClient, queue: FakeQueue, two_tenants: TwoTenants
+) -> None:
+    # An email in the body is not even part of the request's shape any more.
+    body = {"content": "Hi", "customer_email": "victim@example.com"}
+    r = await api.post(
+        "/public/shop-a/messages", json=body, headers=customer_headers("Arjun@Example.com")
+    )
+    assert r.status_code == 202, r.text
+    async with two_tenants.session_for(two_tenants.a) as s:
+        conversation = await s.get_one(Conversation, uuid.UUID(r.json()["conversation_id"]))
+        customer = await s.get_one(Customer, conversation.customer_id)
+    assert customer.email == "arjun@example.com"
+
+
+async def test_no_token_is_401_and_nothing_is_saved(
+    api: AsyncClient, queue: FakeQueue, two_tenants: TwoTenants
+) -> None:
+    r = await post_with(api, None)
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "customer_token_required")
+    async with two_tenants.session_for(two_tenants.a) as s:
+        assert (await s.scalars(select(AgentRun))).all() == []
+    assert queue.sent == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        token_for(secret="someone-else-s-secret-that-is-long-enough-too"),  # forged
+        token_for(tenant="shop-b"),  # signed for another shop
+        token_for(aud="staff"),  # a staff token's audience
+        token_for(exp=datetime.now(UTC) - timedelta(minutes=1)),  # expired
+        token_for(exp=datetime.now(UTC) + timedelta(days=2)),  # signed for too long
+        token_for(tenant=None),  # a claim missing
+        token_for(email="not-an-email"),
+        "not.a.token",
+    ],
+    ids=[
+        "forged",
+        "other-shop",
+        "staff-audience",
+        "expired",
+        "too-long",
+        "no-tenant",
+        "bad-email",
+        "garbage",
+    ],
+)
+async def test_a_bad_token_is_401(
+    api: AsyncClient, queue: FakeQueue, two_tenants: TwoTenants, token: str
+) -> None:
+    r = await post_with(api, f"Bearer {token}")
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_customer_token")
+    assert queue.sent == []
+
+
+async def test_a_staff_token_is_not_a_customer_token(
+    api: AsyncClient, queue: FakeQueue, staff: Staff
+) -> None:
+    headers = await login(api, staff.agent_a)
+    r = await api.post("/public/shop-a/messages", json={"content": "Hi"}, headers=headers)
+    assert (r.status_code, r.json()["error"]["code"]) == (401, "invalid_customer_token")
+
+
+async def test_a_tenant_without_a_secret_is_503(
+    api: AsyncClient, queue: FakeQueue, two_tenants: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CUSTOMER_TOKEN_SECRET")
+    monkeypatch.setattr("support_agent.agents.store_client.dotenv_values", lambda _: {})
+    r = await post(api, NEW)
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "customer_tokens_unavailable")

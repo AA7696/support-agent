@@ -60,6 +60,12 @@ class RefundArgs(BaseModel):
         return None if self.amount_rupees is None else int(self.amount_rupees * 100)
 
 
+def order_not_found(number: str) -> dict[str, Any]:
+    """What the model reads for an order that doesn't exist. Also, word for word, for
+    another customer's order (Step 6.3): the two must look the same."""
+    return {"error": "order_not_found", "message": f"No order {number}"}
+
+
 def order_number_schema(name: str, description: str) -> dict[str, Any]:
     """A strict schema for a tool whose only argument is an order number."""
     return {
@@ -285,7 +291,7 @@ async def _ask_store(
     try:
         data = await fetch()
     except OrderNotFound:
-        return {"error": "order_not_found", "message": f"No order {number}"}
+        return order_not_found(number)
     except StoreConflict as exc:
         message = CONFLICT_MESSAGES.get(exc.code, "The store refused this for this order.")
         return {"error": exc.code, "message": message}

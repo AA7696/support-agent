@@ -14,6 +14,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -48,10 +49,12 @@ from support_agent.agents.store_tools import make_tools
 from support_agent.agents.tools import Tool
 from support_agent.api.app import create_app
 from support_agent.api.deps import get_session_factory
+from support_agent.auth.customer_tokens import create_customer_token
 from support_agent.auth.passwords import hash_password
 from support_agent.checkpoints import open_checkpointer
 from support_agent.config import settings
 from support_agent.db.models import (
+    DEFAULT_CUSTOMER_SECRET_REF,
     Conversation,
     Customer,
     Message,
@@ -214,6 +217,19 @@ def new_id() -> Callable[[], uuid.UUID]:
 # --- Logins (Step 2.3) -------------------------------------------------------------
 
 TEST_JWT_SECRET = "test-only-jwt-secret-at-least-32-characters-long"
+TEST_CUSTOMER_SECRET = "test-only-customer-token-secret-at-least-32-chars"
+
+
+def customer_headers(
+    email: str, slug: str = "shop-a", name: str | None = None, secret: str = TEST_CUSTOMER_SECRET
+) -> dict[str, str]:
+    """The Authorization header of a customer the shop's site vouches for (Step 6.3)."""
+    token = create_customer_token(
+        email=email, tenant_slug=slug, secret=secret, expires_in=timedelta(minutes=30), name=name
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 PASSWORD = "correct horse battery staple"
 
 
@@ -261,6 +277,8 @@ def app(sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPa
     """The real app, on the rolled-back test sessions, with a known JWT secret. Tests that
     need more (the checkpointer, the queue) add their own dependency overrides."""
     monkeypatch.setattr(settings, "jwt_secret", SecretStr(TEST_JWT_SECRET))
+    # Every test tenant's customer-token secret reference (the default) resolves to this.
+    monkeypatch.setenv(DEFAULT_CUSTOMER_SECRET_REF, TEST_CUSTOMER_SECRET)
     app = create_app()
     app.dependency_overrides[get_session_factory] = lambda: sessions
     return app

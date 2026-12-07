@@ -66,8 +66,15 @@ from support_agent.agents.supervisor import (
     review_messages,
 )
 from support_agent.agents.tools import Tool
-from support_agent.agents.triage import Department, Plan, TriageModel, TriageTurn, plan
-from support_agent.events import StepCallback, agent_label
+from support_agent.agents.triage import (
+    Department,
+    Plan,
+    TriageModel,
+    TriageTurn,
+    flag_reason,
+    plan,
+)
+from support_agent.events import FlagCallback, StepCallback, agent_label
 from support_agent.policy import Policy
 
 logger = logging.getLogger(__name__)
@@ -143,6 +150,7 @@ def build_routed_graph(
     today: date,
     min_confidence: float,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    on_flag: FlagCallback | None = None,
 ) -> CompiledStateGraph[Any]:
     """The compiled triage graph. Run it with run_routed(). With a checkpointer, its state
     is saved after every step, departments and worker agents included (Step 5.2)."""
@@ -155,6 +163,11 @@ def build_routed_graph(
         except Exception as exc:  # outage, bad key, unparsable reply: a person takes over
             logger.exception("Triage failed")
             turn = TriageTurn(None, error=type(exc).__name__)
+        # A suspicious message is flagged before any department starts (Step 6.3), so
+        # every tool call of the run already sees the flag.
+        reason = flag_reason(turn.triage, state["question"])
+        if reason is not None and on_flag is not None:
+            await on_flag(reason)
         return {"triage": turn, "plan": plan(turn.triage, min_confidence)}
 
     def fan_out(state: RoutedState) -> str | list[Send]:
@@ -335,6 +348,7 @@ async def run_routed(
     thread_id: str | None = None,
     on_step: StepCallback | None = None,
     decisions: Mapping[str, dict[str, Any]] | None = None,
+    on_flag: FlagCallback | None = None,
 ) -> AgentResult:
     """Triage one customer message, answer it in the right departments and have the
     supervisor check the reply. The result also carries the triage form, the plan, every
@@ -356,7 +370,10 @@ async def run_routed(
     stop reason is "waiting_approval", with the holding reply and the ids of the
     approvals it waits for. To carry on, call again on the same thread with `decisions`:
     approval id -> the decision as JSON. Each paused action gets its own decision through
-    Command(resume={interrupt id: decision}); one still undecided pauses again."""
+    Command(resume={interrupt id: decision}); one still undecided pauses again.
+
+    `on_flag(reason)` (Step 6.3) is awaited when the message looks like an attempt to
+    manipulate the system (triage.flag_reason), before any department starts."""
     if (checkpointer is None) != (thread_id is None):
         raise ValueError("give both a checkpointer and a thread id, or neither")
     graph = build_routed_graph(
@@ -372,6 +389,7 @@ async def run_routed(
         today=today or date.today(),
         min_confidence=min_confidence,
         checkpointer=checkpointer,
+        on_flag=on_flag,
     )
     config: RunnableConfig = {"configurable": {"thread_id": thread_id}} if thread_id else {}
     initial: RoutedState | Command[Any] | None = {

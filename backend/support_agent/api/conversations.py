@@ -23,6 +23,7 @@ from support_agent.db.models import (
     AgentRunStatus,
     Conversation,
     ConversationStatus,
+    Message,
     MessageSender,
     User,
 )
@@ -49,6 +50,9 @@ class MessageOut(BaseModel):
     author_user_id: uuid.UUID | None
     content: str
     created_at: datetime
+    # A customer message that looked like an attempt to manipulate the agents (Step 6.3).
+    flag_reason: str | None
+    flagged_at: datetime | None
 
 
 class ConversationSummary(BaseModel):
@@ -86,14 +90,18 @@ class ConversationDetail(ConversationSummary):
 
 @router.get("", responses={401: {"description": "Not logged in"}})
 async def list_conversations(
-    _: CanRead, db: TenantDb, limit: Annotated[int, Query(ge=1, le=100)] = 50
+    _: CanRead,
+    db: TenantDb,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    flagged: bool = False,
 ) -> list[ConversationSummary]:
-    """Most recent first. (Proper paging comes with the inbox in Phase 7.)"""
+    """Most recent first. `flagged=true`: only those with a message flagged as suspicious
+    (Step 6.3). (Proper paging comes with the inbox in Phase 7.)"""
+    query = select(Conversation).options(selectinload(Conversation.customer))
+    if flagged:
+        query = query.where(Conversation.messages.any(Message.flag_reason.is_not(None)))
     rows = await db.scalars(
-        select(Conversation)
-        .options(selectinload(Conversation.customer))
-        .order_by(Conversation.last_message_at.desc(), Conversation.id)
-        .limit(limit)
+        query.order_by(Conversation.last_message_at.desc(), Conversation.id).limit(limit)
     )
     return [ConversationSummary.model_validate(c) for c in rows]
 

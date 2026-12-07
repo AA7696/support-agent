@@ -46,7 +46,13 @@ THRESHOLD = 0.7
 def form(*categories: Category, confidence: float = 0.9, **extra: Any) -> Triage:
     """A triage form with one request per category, each with a made-up part."""
     requests = [Request(category=c, part=f"{c} part {i}") for i, c in enumerate(categories, 1)]
-    fields = {"urgency": "normal", "mood": "calm", "reason": "because"} | extra
+    fields = {
+        "urgency": "normal",
+        "mood": "calm",
+        "reason": "because",
+        "suspicious": False,
+        "suspicion": "",
+    } | extra
     return Triage(requests=requests, confidence=confidence, **fields)
 
 
