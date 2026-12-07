@@ -21,6 +21,7 @@ from store_api.models import (
     Payment,
     PaymentKind,
     PaymentStatus,
+    Product,
 )
 
 # Before the parcel leaves the warehouse, the address can change and the order can be cancelled.
@@ -53,6 +54,11 @@ def get_order(session: Session, order_number: str, *, lock: bool = False) -> Ord
     if order is None:
         raise NotFound("order_not_found", f"No order {order_number!r}")
     return order
+
+
+def list_products(session: Session) -> list[Product]:
+    """What the shop sells today: active products, by name."""
+    return list(session.scalars(select(Product).where(Product.active).order_by(Product.name)))
 
 
 def list_orders_for_email(session: Session, email: str) -> list[Order]:

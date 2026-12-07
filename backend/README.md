@@ -34,7 +34,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/policy.py` | The policy engine (Step 6.1): `PolicyRules` (each tenant's rules, stored in `policies`), the pure `check()` deciding allow / deny / needs_approval, and `StorePolicy`, which fetches the facts for an action from the store, fails closed and records each decision in `tool_calls`. `hand_loop.run_tool()` asks it before every tool call |
 | `support_agent/approvals.py` | Human approval (Step 6.2): what a paused action asks (`ApprovalRequest`) and what a person decided (`ApprovalDecision`); `PausingApprover` opens the approval and pauses the run with LangGraph's `interrupt()` until someone decides |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
-| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, `/public/{slug}/messages`, `/approvals`, the auth dependencies, the error shape |
+| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, `/public/{slug}/messages` and `/public/{slug}/conversations` (the customer's view), `/approvals`, the auth dependencies, the error shape |
 | `support_agent/worker/` | The worker process (Step 5.1): `main.py` checks what it needs and polls the queue, `jobs.py` handles one job safely even when it arrives twice, `runner.py` runs the triage graph against the tenant's store |
 | `support_agent/queue.py` | The job queue (boto3 over SQS, ElasticMQ locally): a job holds only the run's id and its tenant |
 | `alembic.ini`, `migrations/` | Alembic: the only way the schema is created or changed |
@@ -229,6 +229,20 @@ the store page, mint one with `uv run support-customer-token --email ... [--name
   Staff see flags in `GET /conversations/{id}` and list them with `GET /conversations?flagged=true`.
 - `uv run pytest -m live --no-cov tests/test_injection.py` sends real attacks to the real
   model and store-api (riya.sharma@example.com) and checks the store didn't change.
+
+## The customer's view (Step 7.1)
+
+The store page (`web/`) reads and follows the customer's own conversation, with the same
+customer token as posting:
+
+- `GET /public/{slug}/conversations/{id}`: the status and messages (id, sender, content,
+  time; no flags or staff ids).
+- `GET /public/{slug}/conversations/{id}/events`: live updates as SSE: `run` (status),
+  `progress` (a sentence for the customer, from the `step` events: "Checking your payments…",
+  each said once per run) and `reply`. `flag` events are left out. Ids are the Redis
+  stream ids, so `Last-Event-ID` works as on the staff stream.
+- Someone else's conversation, or the same email's at another shop: 404
+  `conversation_not_found`. No or bad token: 401, as for posting.
 
 ## Windows note
 

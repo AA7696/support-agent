@@ -42,6 +42,15 @@ class Address(Schema):
 # --- Orders -------------------------------------------------------------------
 
 
+class ProductOut(Schema):
+    """One product in the catalogue (Step 7.1, for the store page)."""
+
+    sku: str
+    name: str
+    price_paise: int
+    currency: str = "INR"
+
+
 class OrderSummary(Schema):
     """One line in a customer's order list."""
 

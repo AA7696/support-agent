@@ -123,3 +123,22 @@ def test_failed_charge_counts_as_nothing_paid(client: TestClient, auth: dict[str
     assert body["payments"][0]["status"] == "failed"
     assert body["paid_paise"] == 0
     assert body["refundable_paise"] == 0
+
+
+def test_products_are_the_active_ones_by_name(client: TestClient, auth: dict[str, str]) -> None:
+    r = client.get("/products", headers=auth)
+    assert r.status_code == 200
+    products = r.json()
+    names = [p["name"] for p in products]
+    assert names == sorted(names)
+    assert len(products) == 14  # 15 in the seed, one withdrawn
+    assert {
+        "sku": "HEAD-OE-01",
+        "name": "Wireless Over-Ear Headphones",
+        "price_paise": 499900,
+        "currency": "INR",
+    } in products
+
+
+def test_products_need_the_token(client: TestClient) -> None:
+    assert client.get("/products").status_code == 401

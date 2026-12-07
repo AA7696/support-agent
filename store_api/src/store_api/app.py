@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from store_api.config import settings
 from store_api.errors import register_error_handlers
-from store_api.routes import router
+from store_api.routes import products_router, router
 
 
 @asynccontextmanager
@@ -37,6 +37,7 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(router)
+    app.include_router(products_router)
     return app
 
 

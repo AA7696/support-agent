@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 6.3 (Identity checks and prompt-injection defences), 2026-12-08.
+**Last updated:** after Step 7.1 (Store page and chat widget), 2026-12-08.
 
 ---
 
@@ -16,12 +16,19 @@ A customer message now goes in through support-api, waits on the queue and is an
 
 Since Step 6.3 a message needs a customer token signed by the shop's site; the customer's email comes from it, and the policy engine refuses any order that isn't theirs. Triage flags messages that try to instruct the agents: the flag is saved on the message, published as an event, and makes every action in that run wait for a person.
 
+Since Step 7.1 the customer uses the store page (`web/`, Next.js): it reads products and the customer's orders from store-api on its server, and its chat widget talks only to the page's own route handlers, which mint the customer token and pass messages, the conversation and its live stream on to support-api. The customer's stream has no flags and shows steps as plain sentences (§8).
+
 ```mermaid
 flowchart LR
     subgraph people[People]
-        cust["Customer<br/>(curl + support-customer-token today;<br/>chat widget 7.1)"]
+        cust["Customer<br/>(browser: store page + chat widget)"]
         dev["Developer at the terminal"]
         staff["Support staff<br/>(curl / Swagger UI today;<br/>dashboard 7.2)"]
+    end
+
+    subgraph webapp["web/ (Next.js :3000)"]
+        page["/store page<br/>server components"]
+        proxy["/api/chat/* route handlers<br/>cookie → customer token"]
     end
 
     subgraph backend["backend/ (support_agent)"]
@@ -51,7 +58,10 @@ flowchart LR
 
     redis["Redis<br/>one stream per conversation<br/>tenant:{t}:conversation:{c}:events"]
 
-    cust -->|"POST /public/{slug}/messages<br/>Bearer customer token (shop-signed)"| api
+    cust -->|"GET /store (login cookie)"| page
+    page -->|"GET /products · /orders?email=<br/>(service token)"| sapi
+    cust -->|"POST /api/chat/messages<br/>GET …/conversations/{id}(/events)"| proxy
+    proxy -->|"POST /public/{slug}/messages<br/>GET /public/{slug}/conversations/{id}(/events)<br/>Bearer customer token (minted per request)"| api
     api -->|"message + queued run"| supportdb
     api -->|"job: run id + tenant id"| sqs
     sqs -->|"long poll"| worker
@@ -74,7 +84,8 @@ flowchart LR
     worker -->|"XADD: run status, steps, flag, reply<br/>(best effort)"| redis
     redis -->|"XREAD after Last-Event-ID"| api
     api -->|"GET /conversations/{id}/events<br/>(SSE, ping every 15 s)"| staff
-    api -.->|"customer stream (7.1)"| cust
+    api -->|"customer SSE: run, progress, reply<br/>(no flags)"| proxy
+    proxy -->|"same stream (EventSource)"| cust
 ```
 
 ## 2. A customer message through the queue
@@ -285,13 +296,45 @@ sequenceDiagram
     A-->>U: list of conversations (another tenant's id → 404)
 ```
 
-## 8. Where it is heading
+## 8. The store page and chat widget
+
+The browser never holds a token. The page's server reads the signed login cookie, mints a 10-minute customer token for each request and passes it on; the event stream is passed through as it comes.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (chat widget)
+    participant N as Next.js (web/)
+    participant A as support-api
+    participant R as Redis stream
+    participant S as store-api
+
+    B->>N: GET /store (store_session cookie)
+    N->>S: GET /products · GET /orders?email= (service token)
+    N-->>B: frame at once, then orders and products stream in (Suspense)
+    B->>N: POST /api/chat/messages {content, conversation_id?}
+    N->>N: verify the cookie (HS256, aud store) · mint customer token (aud customer, 10 min)
+    N->>A: POST /public/demo-store/messages · Bearer customer token
+    A-->>N: 202 {conversation_id, message_id, agent_run_id}
+    N-->>B: 202 (the widget stores conversation_id in localStorage)
+    B->>N: EventSource /api/chat/conversations/{id}/events (Last-Event-ID on reconnect)
+    N->>A: GET /public/demo-store/conversations/{id}/events · Bearer · Last-Event-ID
+    A->>R: XREAD after that id
+    R-->>A: run · step · flag · reply
+    Note over A: for the customer: flag dropped · step → progress sentence (once per run) · run, reply as they are
+    A-->>N: SSE
+    N-->>B: SSE passed through (closes upstream when the browser leaves)
+    Note over B: reducer: queued → working (progress lines) → answered / waiting / with a person.<br/>On reload: GET …/conversations/{id} for the history, then the stream replays; replies already shown are skipped
+```
+
+Someone else's conversation, or the same email's at another shop, is 404 on both routes. No login: the page's handlers answer 401 `not_logged_in` without calling support-api.
+
+## 9. Where it is heading
 
 The target flow from the planning diagram. Built parts are solid; dashed parts show the step that adds them.
 
 ```mermaid
 flowchart LR
-    cust["Customer<br/>chat widget (7.1)"] -->|"message + customer token (curl today)"| api["support-api"]
+    cust["Customer<br/>store page + chat widget"] -->|"message (customer token added by the page's server)"| api["support-api"]
     api -->|enqueue| sqs["SQS"]
     sqs -->|job| wk["support-worker"]
     wk -->|runs| agents["Agent graph<br/>triage → departments → merge"]
@@ -305,7 +348,8 @@ flowchart LR
     wk -->|checkpoints| pg
     wk -->|events| redis["Redis Streams"]
     redis -->|"SSE (staff, curl today)"| api
-    api -.->|"SSE (dashboard 7.2, widget 7.1)"| dash["Dashboard / widget"]
+    api -->|"customer SSE (via the page)"| cust
+    api -.->|"SSE (dashboard 7.2)"| dash["Staff dashboard"]
 ```
 
 ---
@@ -322,3 +366,4 @@ flowchart LR
 | 6.1 | Every tool call goes through `run_tool`, which asks the policy engine first: the tenant's rules (new `policies` table) and, for an action, facts fetched from the store. Only `allow` runs the tool; each decision is a `tool_calls` row. Two actions exist now: `cancel_order` (Orders `cancellations`) and `issue_refund` (Billing `refund_desk`), sent as POSTs with an idempotency key. §1 gains the gate, §2 the rules and records, §4 the two workers, §5 is redrawn around the policy, §7's policy arrow is now built (approval stays planned for 6.2). |
 | 6.2 | `needs_approval` now pauses the run: `run_tool` asks a person through the `PausingApprover`, which opens an `approvals` row and calls `interrupt()`. The worker marks the run `waiting_approval`, the conversation `needs_approval`, posts a holding reply and deletes the job. `GET /approvals` and `POST /approvals/{id}/decision` record who decided what and why; the last decision queues the run again, and the worker resumes it with `Command(resume=…)`. §1 gains the approver, the approvals table and the staff decision path; §2 the pause outcome; new §6 shows pause → decision → resume; old §6–§7 renumbered §7–§8; §8's approval arrows are now built (the dashboard queue stays for 7.3). |
 | 6.3 | A message now needs a customer token signed by the shop's site (HS256, `aud=customer`, per-tenant secret); the customer comes from the token, and bad or missing tokens get 401 before anything is saved. The policy engine fetches the owner of any order a tool names and refuses (`not_your_order`) anything that isn't the customer's, reads included; the model sees it as `order_not_found`. Triage's `suspicious` field and a keyword backstop flag a message: the worker saves `flag_reason`, publishes a `flag` event, and every action in that run needs approval. Staff list flagged conversations with `?flagged=true`. §1 gains the token, the owner check, the flag and the filter; §2 the token check and the flag; §3 the flag; §5 the owner check; §8 the token. |
+| 7.1 | The customer now uses the store page in `web/` (Next.js). Its server reads products (new store-api `GET /products`) and the customer's orders with the store token, and its route handlers pass chat traffic on to support-api with a customer token minted per request, so the browser holds no token. New customer routes `GET /public/{slug}/conversations/{id}` and `/events`; the customer's stream drops flags and turns steps into sentences. §1 gains the web app and its arrows (the customer stream is now built); new §8 shows the page, the proxy and the filtered stream; old §8 renumbered §9, where the widget's arrows are now built (the dashboard stays for 7.2). |

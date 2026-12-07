@@ -23,6 +23,7 @@ In `/docs`, click **Authorize** and paste the token.
 | Method and path | Does |
 |---|---|
 | `GET /health` | Liveness check, no token |
+| `GET /products` | Products on sale, by name (withdrawn ones left out; for the store page) |
 | `GET /orders?email=` | A customer's orders, newest first (unknown email: empty list) |
 | `GET /orders/{order_number}` | Status, items, shipping address, total |
 | `GET /orders/{order_number}/shipments` | Carrier, tracking, status, expected delivery |

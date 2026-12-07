@@ -18,6 +18,7 @@ from store_api.schemas import (
     OrderShipments,
     OrderSummary,
     PaymentOut,
+    ProductOut,
     RefundRequest,
     RefundResult,
     ShipmentOut,
@@ -25,6 +26,12 @@ from store_api.schemas import (
 
 # Every route on this router needs the service token.
 router = APIRouter(prefix="/orders", tags=["orders"], dependencies=[Depends(require_token)])
+
+# The catalogue, for the store page (Step 7.1). Also behind the token: only the shop's own
+# site calls this API.
+products_router = APIRouter(
+    prefix="/products", tags=["products"], dependencies=[Depends(require_token)]
+)
 
 SessionDep = Annotated[Session, Depends(get_session)]
 
@@ -80,6 +87,12 @@ def order_payments(order: Order) -> OrderPayments:
 
 
 # --- Read endpoints -----------------------------------------------------------
+
+
+@products_router.get("", responses=UNAUTHORIZED)
+def list_products(session: SessionDep) -> list[ProductOut]:
+    """Every product on sale, by name. Withdrawn products are left out."""
+    return [ProductOut.model_validate(p) for p in services.list_products(session)]
 
 
 @router.get("", responses=UNAUTHORIZED)

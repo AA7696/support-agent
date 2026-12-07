@@ -6,7 +6,14 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import FastAPI
 
-from support_agent.api import approvals, auth, conversations, health, messages
+from support_agent.api import (
+    approvals,
+    auth,
+    conversations,
+    health,
+    messages,
+    public_conversations,
+)
 from support_agent.api.deps import jwt_secret
 from support_agent.api.errors import register_error_handlers
 from support_agent.checkpoints import open_checkpointer
@@ -40,6 +47,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(conversations.router)
     app.include_router(messages.router)
+    app.include_router(public_conversations.router)
     app.include_router(approvals.router)
     return app
 
