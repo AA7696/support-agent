@@ -63,6 +63,7 @@ from support_agent.db.models import (
 )
 from support_agent.db.session import all_tenants_session, tenant_session
 from support_agent.events import READ_TIMEOUT, RedisEvents
+from support_agent.policy import DEFAULT_RULES, StorePolicy
 
 
 @pytest.fixture(scope="session")
@@ -343,6 +344,12 @@ def live_tools(live_store: StoreClient) -> dict[str, Tool]:
     if settings.openai_api_key is None:
         pytest.skip("OPENAI_API_KEY not set")
     return make_tools(live_store)
+
+
+@pytest.fixture
+def live_policy(live_store: StoreClient) -> StorePolicy:
+    """The policy engine with the default rules, its facts from the running store-api."""
+    return StorePolicy(DEFAULT_RULES, live_store)
 
 
 @pytest.fixture

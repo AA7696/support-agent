@@ -13,7 +13,7 @@ from support_agent.agents.hand_loop import ToolRequest, run_tool
 from support_agent.agents.store_client import StoreClient
 from support_agent.agents.store_tools import STORE_UNAVAILABLE_MESSAGE, day, make_tools
 from support_agent.agents.tools import Tool, rupees
-from tests.fake_store import fake_tools, on
+from tests.fake_store import fake_policy, fake_tools, on
 
 pytestmark = pytest.mark.anyio
 
@@ -22,7 +22,9 @@ async def call(
     name: str, order_number: str, tools: dict[str, Tool] | None = None
 ) -> tuple[dict[str, Any], bool]:
     request = ToolRequest("call_1", name, json.dumps({"order_number": order_number}))
-    tool_run = await run_tool(tools or fake_tools(), request)
+    tool_run = await run_tool(
+        tools or fake_tools(), request, agent="assistant", policy=fake_policy()
+    )
     return json.loads(tool_run.output), tool_run.ok
 
 
@@ -140,5 +142,25 @@ def test_tool_names_and_order() -> None:
     store = StoreClient("http://unused", "t")
     assert list(make_tools(store)) == [
         "lookup_order", "track_shipment", "get_payments", "search_policy",
+        "cancel_order", "issue_refund",
     ]  # fmt: skip
     assert store_tools.GET_PAYMENTS_SCHEMA["description"].endswith("It can't issue refunds.")
+
+
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [
+        ("cannot_cancel", "already shipped"),
+        ("idempotency_key_reused", "already made in this conversation"),
+        ("something_new", "The store refused this"),
+    ],
+)
+async def test_a_refused_action_is_explained_in_our_own_words(code: str, text: str) -> None:
+    def refuse(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(409, json={"error": {"code": code, "message": "internal words"}})
+
+    tools = make_tools(StoreClient("http://s", "t", transport=httpx2.MockTransport(refuse)))
+    result = await tools["cancel_order"].run(store_tools.OrderNumberArgs(order_number="ORD-1"))
+    assert result["error"] == code
+    assert text in result["message"]
+    assert "internal words" not in result["message"]

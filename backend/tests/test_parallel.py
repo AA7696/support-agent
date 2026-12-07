@@ -27,7 +27,8 @@ from support_agent.agents.routed_agent import merge_messages, run_routed
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Category, Request, Triage, TriageTurn
 from support_agent.config import settings
-from tests.fake_store import TODAY, fake_tools
+from support_agent.policy import StorePolicy
+from tests.fake_store import TODAY, fake_policy, fake_tools
 from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_departments import ScriptedManager, delegate, reply
 from tests.test_hand_loop import ScriptedModel, answer
@@ -114,6 +115,7 @@ async def routed(triage: FixedTriage, managers: Any, model: Any) -> AgentResult:
         model=model,
         supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=2,
@@ -295,6 +297,7 @@ async def test_command_prints_each_department_and_the_parallel_times() -> None:
         FixedTriage(*TWO_PARTS),
         managers,
         ScriptedSupervisor(),
+        policy=fake_policy(),
     )
     text = out.getvalue()
     lines = [
@@ -322,7 +325,7 @@ async def test_command_prints_each_department_and_the_parallel_times() -> None:
 
 @pytest.mark.live
 async def test_live_two_part_message_runs_both_departments(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
     from support_agent.agents.manager import OpenAIManagerModel
@@ -336,6 +339,7 @@ async def test_live_two_part_message_runs_both_departments(
         model=OpenAIModel(openai_client, settings.openai_model),
         supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
+        policy=live_policy,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
         max_retries=settings.supervisor_max_retries,

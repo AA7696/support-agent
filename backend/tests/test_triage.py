@@ -32,7 +32,8 @@ from support_agent.agents.triage import (
     plan,
 )
 from support_agent.config import Settings, settings
-from tests.fake_store import TODAY, fake_tools
+from support_agent.policy import StorePolicy
+from tests.fake_store import TODAY, fake_policy, fake_tools
 from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_departments import ScriptedManager, reply
 from tests.test_hand_loop import ScriptedModel, answer
@@ -80,6 +81,7 @@ async def routed(
         model=model,
         supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=2,
@@ -304,7 +306,14 @@ async def test_command_prints_the_triage_line() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["I was charged twice!"])
     await ask_cli.ask(
-        args, ScriptedModel(), fake_tools(), out, triage, manager, ScriptedSupervisor()
+        args,
+        ScriptedModel(),
+        fake_tools(),
+        out,
+        triage,
+        manager,
+        ScriptedSupervisor(),
+        policy=fake_policy(),
     )
     text = out.getvalue()
     assert "── triage (50 in / 5 out tokens)" in text
@@ -319,7 +328,14 @@ async def test_command_prints_a_failed_triage() -> None:
     args = ask_cli.parse_args(["Hi"])
     triage = FakeTriage(turn(None, "refused"))
     await ask_cli.ask(
-        args, ScriptedModel(), fake_tools(), out, triage, ScriptedManager(), ScriptedSupervisor()
+        args,
+        ScriptedModel(),
+        fake_tools(),
+        out,
+        triage,
+        ScriptedManager(),
+        ScriptedSupervisor(),
+        policy=fake_policy(),
     )
     text = out.getvalue()
     assert "failed (refused) → escalation" in text
@@ -328,7 +344,13 @@ async def test_command_prints_a_failed_triage() -> None:
 
 async def test_the_triage_engine_needs_a_triage_model() -> None:
     with pytest.raises(ValueError, match="needs triage, manager and supervisor models"):
-        await ask_cli.ask(ask_cli.parse_args(["Hi"]), ScriptedModel(), fake_tools(), io.StringIO())
+        await ask_cli.ask(
+            ask_cli.parse_args(["Hi"]),
+            ScriptedModel(),
+            fake_tools(),
+            io.StringIO(),
+            policy=fake_policy(),
+        )
 
 
 def test_show_graph_draws_triage_by_default(capsys: pytest.CaptureFixture[str]) -> None:
@@ -372,7 +394,7 @@ async def test_live_triage_routes_sample_messages(openai_client: AsyncOpenAI) ->
 
 @pytest.mark.live
 async def test_live_routed_agent_answers_from_the_real_store(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
     from support_agent.agents.manager import OpenAIManagerModel
@@ -385,6 +407,7 @@ async def test_live_routed_agent_answers_from_the_real_store(
         model=OpenAIModel(openai_client, settings.openai_model),
         supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
+        policy=live_policy,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
         max_retries=settings.supervisor_max_retries,

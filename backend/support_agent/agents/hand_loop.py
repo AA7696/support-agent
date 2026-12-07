@@ -8,7 +8,9 @@
     out of steps: stop with a safe hand-over reply
 
 The model never runs anything itself: it only *asks* for a tool, and this code decides
-whether and how to run it (Phase 6's safety rules will sit exactly here). The model also
+whether and how to run it. Since Step 6.1 that decision is the policy engine's
+(policy.py): run_tool() can't be called without a policy, and nothing runs that the
+policy didn't allow. The model also
 has no memory: every call sends the whole history again, which is why each step costs
 more than the last.
 
@@ -19,7 +21,7 @@ the real ones read store-api (store_tools.py, Step 3.3); tests pass tools over a
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openai import AsyncOpenAI
@@ -27,6 +29,8 @@ from openai import AsyncOpenAI
 from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
 from support_agent.agents.triage import Department, Plan, Route, TriageTurn
+from support_agent.db.models import PolicyDecision, ToolCallStatus
+from support_agent.policy import Policy, PolicyResult, ToolCallRecord
 
 if TYPE_CHECKING:  # supervisor.py imports this module, so only for type checking
     from support_agent.agents.supervisor import Review
@@ -44,6 +48,9 @@ You are the customer-support assistant of an Indian online store. Today is {toda
 - You can only look things up. If the customer wants something changed (a refund, a
   cancellation, a new address), explain the policy and say a colleague will take it from
   there."""
+
+# The agent label a single agent (Steps 3.1-3.3) runs under, for the policy.
+SINGLE_AGENT = "assistant"
 
 HANDOVER_REPLY = (
     "Sorry, I couldn't sort this out myself. I'm passing your question to a colleague, "
@@ -128,7 +135,12 @@ class ToolRun:
     name: str
     arguments: str
     output: str  # the JSON text the model was given back
-    ok: bool  # False: unknown tool, bad arguments or the tool failed
+    ok: bool  # False: unknown tool, bad arguments, refused by the policy or the tool failed
+    # The policy's decision ("allow", "deny", "needs_approval") and the rule that made it
+    # (Step 6.1). Empty when the call never reached the policy (unknown tool, bad
+    # arguments). Plain strings, so checkpoints need no new classes.
+    decision: str = ""
+    rule: str = ""
 
 
 @dataclass
@@ -222,21 +234,40 @@ class DepartmentResult:
 # --- Running tools ----------------------------------------------------------------------
 
 
-async def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
-    """Run one tool request. Problems become a JSON error *for the model to read*, so it
-    can correct itself or tell the customer, instead of crashing the whole conversation."""
+async def run_tool(
+    tools: dict[str, Tool], request: ToolRequest, *, agent: str, policy: Policy
+) -> ToolRun:
+    """Run one tool request, if the policy allows it. Problems become a JSON error *for
+    the model to read*, so it can correct itself or tell the customer, instead of crashing
+    the whole conversation.
+
+    `agent` says who is asking (e.g. "billing.refund_desk"). It comes from our code, never
+    from the model, so a model can't claim to be someone else. `policy` has no default on
+    purpose: a call that skips it doesn't type-check."""
     tool = tools.get(request.name)
     if tool is None:
         result: dict[str, Any] = {
             "error": "unknown_tool",
             "message": f"There is no tool {request.name!r}. Available: {sorted(tools)}",
         }
-        ok = False
+        return _tool_run(request, result, ok=False)
+    try:
+        args = parse_args(tool, request.arguments)
+    except ToolInputError as exc:
+        return _tool_run(request, {"error": "invalid_arguments", "message": str(exc)}, ok=False)
+
+    started = datetime.now(UTC)
+    try:
+        verdict = await policy.decide(agent, tool.name, args)
+    except Exception:  # fail closed: no decision means no action
+        logger.exception("The policy failed on %s by %s", tool.name, agent)
+        verdict = PolicyResult(PolicyDecision.DENY, "policy_failed", "This couldn't be checked.")
+
+    if verdict.decision != PolicyDecision.ALLOW:
+        result, ok, status = _refusal(verdict), False, ToolCallStatus.REJECTED
     else:
         try:
-            result, ok = await tool.run(parse_args(tool, request.arguments)), True
-        except ToolInputError as exc:
-            result, ok = {"error": "invalid_arguments", "message": str(exc)}, False
+            result, ok = await tool.run(args), True
         except ToolFailed as exc:  # an expected failure, with a message safe to show
             result, ok = {"error": exc.error, "message": exc.message}, False
         except Exception:
@@ -244,7 +275,51 @@ async def run_tool(tools: dict[str, Tool], request: ToolRequest) -> ToolRun:
             # that it failed, so nothing internal reaches the customer.
             logger.exception("Tool %s failed", request.name)
             result, ok = {"error": "tool_failed", "message": "The tool failed"}, False
-    return ToolRun(request.name, request.arguments, json.dumps(result, ensure_ascii=False), ok)
+        status = ToolCallStatus.EXECUTED if ok else ToolCallStatus.FAILED
+
+    await policy.record(
+        ToolCallRecord(
+            agent=agent,
+            tool=tool.name,
+            arguments=args.model_dump(mode="json"),
+            decision=verdict.decision,
+            rule=verdict.rule,
+            status=status.value,
+            result=result,
+            started_at=started,
+            finished_at=datetime.now(UTC),
+        )
+    )
+    return _tool_run(request, result, ok=ok, verdict=verdict)
+
+
+def _refusal(verdict: PolicyResult) -> dict[str, Any]:
+    """What the model reads instead of a tool result when the policy says no or not yet.
+    Not the rule's name: that is for the audit trail, and a model would repeat it to the
+    customer (it did, live)."""
+    if verdict.decision == PolicyDecision.NEEDS_APPROVAL:
+        return {
+            "error": "needs_approval",
+            "message": f"{verdict.reason} Nothing has been done yet. Tell the customer a "
+            "colleague will review the request and get back to them.",
+        }
+    return {
+        "error": "policy_denied",
+        "message": f"{verdict.reason} Don't try again; explain this to the customer.",
+    }
+
+
+def _tool_run(
+    request: ToolRequest, result: dict[str, Any], *, ok: bool, verdict: PolicyResult | None = None
+) -> ToolRun:
+    return ToolRun(
+        request.name,
+        request.arguments,
+        json.dumps(result, ensure_ascii=False),
+        ok,
+        decision=verdict.decision.value if verdict else "",
+        rule=verdict.rule if verdict else "",
+    )
 
 
 # --- The loop ---------------------------------------------------------------------------
@@ -255,10 +330,13 @@ async def run_agent(
     *,
     model: Model,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     today: date | None = None,
+    agent: str = SINGLE_AGENT,
 ) -> AgentResult:
-    """Answer one customer message, using tools as often as needed, up to max_steps calls."""
+    """Answer one customer message, using tools as often as needed, up to max_steps calls.
+    Every tool call is checked by `policy` as `agent`."""
     today = today or date.today()
     tool_schemas = [t.schema for t in tools.values()]
     instructions = INSTRUCTIONS.format(today=today.isoformat())
@@ -277,7 +355,10 @@ async def run_agent(
             return AgentResult(turn.text, "answered", steps)
 
         # The model can ask for several tools in one turn; run them all, then ask again.
-        runs = [await run_tool(tools, request) for request in turn.tool_requests]
+        runs = [
+            await run_tool(tools, request, agent=agent, policy=policy)
+            for request in turn.tool_requests
+        ]
         for request, tool_run in zip(turn.tool_requests, runs, strict=True):
             history.append(
                 {

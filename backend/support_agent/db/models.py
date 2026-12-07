@@ -203,8 +203,29 @@ class ToolCall(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     policy_decision: Mapped[PolicyDecision | None] = mapped_column(
         status_column(PolicyDecision)
     )  # filled in by the policy engine (Step 6.1)
+    # Which rule decided, e.g. "over_refund_limit", and the version of the tenant's rules it
+    # came from (Step 6.1): an audit can say why, by the rules of the day.
+    policy_rule: Mapped[str | None] = mapped_column(String(60))
+    policy_version: Mapped[int | None]
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
     error: Mapped[str | None] = mapped_column(Text)
 
     agent_run: Mapped[AgentRun] = relationship(back_populates="tool_calls")
+
+
+class TenantPolicy(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """A tenant's policy rules (Step 6.1): which agent may use which tool, refund limits
+    and windows, what always needs a person. One row per tenant. `rules` is JSON checked
+    by policy.PolicyRules, so the engine's code stays the same for every tenant and the
+    version 2 policy editor only edits this row."""
+
+    __tablename__ = "policies"
+    __table_args__ = (UniqueConstraint("tenant_id"),)
+
+    # Raised by one on every change; each tool call records the version that decided it.
+    version: Mapped[int] = mapped_column(default=1)
+    rules: Mapped[dict[str, Any]]  # JSONB
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.clock_timestamp(), onupdate=func.clock_timestamp()
+    )

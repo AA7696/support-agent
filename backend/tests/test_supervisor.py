@@ -37,7 +37,8 @@ from support_agent.agents.supervisor import (
 )
 from support_agent.agents.tools import Tool
 from support_agent.config import settings
-from tests.fake_store import TODAY, fake_tools
+from support_agent.policy import StorePolicy
+from tests.fake_store import TODAY, fake_policy, fake_tools
 from tests.fake_supervisor import ScriptedSupervisor, approve, escalate, retry
 from tests.test_departments import FixedTriage, ScriptedManager, delegate, reply
 from tests.test_hand_loop import ScriptedModel, answer, wants
@@ -67,6 +68,7 @@ async def routed(
         model=model,
         supervisor_model=supervisor,
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=max_retries,
@@ -408,7 +410,14 @@ async def test_command_prints_each_round_and_the_problems() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["Refund ORD-10001?"])
     await ask_cli.ask(
-        args, ScriptedModel(), fake_tools(), out, FixedTriage("billing"), manager, supervisor
+        args,
+        ScriptedModel(),
+        fake_tools(),
+        out,
+        FixedTriage("billing"),
+        manager,
+        supervisor,
+        policy=fake_policy(),
     )
     text = out.getvalue()
     lines = [
@@ -439,6 +448,7 @@ async def test_command_prints_a_failed_review() -> None:
         FixedTriage("orders"),
         ScriptedManager(reply(OrdersDecision, "Hello.")),
         ScriptedSupervisor(None),
+        policy=fake_policy(),
     )
     assert "── supervisor (40 in / 8 out tokens)\n   failed (refused) → hand over" in out.getvalue()
 
@@ -446,10 +456,12 @@ async def test_command_prints_a_failed_review() -> None:
 # --- The real thing ---------------------------------------------------------------------
 
 
-async def live_review(tools: dict[str, Tool], client: AsyncOpenAI, draft: str) -> Verdict:
+async def live_review(
+    tools: dict[str, Tool], policy: StorePolicy, client: AsyncOpenAI, draft: str
+) -> Verdict:
     """A real review of `draft` against the real ORD-10007 payments (₹1,499 refundable)."""
     request = ToolRequest("call_1", "get_payments", '{"order_number": "ORD-10007"}')
-    run = await run_tool(tools, request)
+    run = await run_tool(tools, request, agent="billing.payments", policy=policy)
     billing = department("billing", draft, [run])
     billing.parts[:] = ["How much of ORD-10007 can be refunded"]
     messages = review_messages(
@@ -465,18 +477,18 @@ async def live_review(tools: dict[str, Tool], client: AsyncOpenAI, draft: str) -
 
 @pytest.mark.live
 async def test_live_supervisor_catches_a_wrong_amount(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     draft = "Good news: ₹2,000 can still be refunded for ORD-10007. A colleague will take it from there."
-    verdict = await live_review(live_tools, openai_client, draft)
+    verdict = await live_review(live_tools, live_policy, openai_client, draft)
     assert verdict.action == "retry"
     assert any(p.check == "accuracy" and p.department == "billing" for p in verdict.problems)
 
 
 @pytest.mark.live
 async def test_live_supervisor_approves_a_correct_reply(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     draft = "₹1,499 can still be refunded for ORD-10007. A colleague will take it from there."
-    verdict = await live_review(live_tools, openai_client, draft)
+    verdict = await live_review(live_tools, live_policy, openai_client, draft)
     assert verdict.action == "approve", verdict.problems

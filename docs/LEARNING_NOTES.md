@@ -852,3 +852,39 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 8. Why is the reply event published only after the save commits?
 9. Why does the events endpoint release its database session before streaming, and why must the Redis reader's socket timeout be longer than its `XREAD` wait?
 10. Why can't the tests use `ASGITransport` for the stream, and what do they do instead?
+
+## Step 6.1: Policy engine
+
+**What was built:** every tool call now passes a check in code before it runs. Agents can really cancel orders and issue refunds, but only when the tenant's rules allow it. Otherwise the action is refused, or held for a colleague (the pause itself comes in 6.2), and every decision is written down.
+
+**Guardrails in code vs in prompts.** A prompt is a request to the model ("don't refund more than ₹2,000"). A confused model, a persuasive customer or a prompt injection can talk it out of that. A check in code runs whatever the model believes. The model only *asks* for a tool; `run_tool` decides. Prompts still matter (they make good requests likely), but they are never the guard.
+
+**One choke point.** Every tool, every agent and both engines go through `hand_loop.run_tool`. That is the only place a check can't be skipped, and a tool added next month is checked without anyone remembering to. Making `policy` a required argument with no default turns "forgot the policy" into a type error, not a silent hole.
+
+**Seeing vs doing.** Each worker is still offered only its own two tools. That is what it *sees*. What it *may do* is the policy's call, checked again on every call, so a wiring mistake that hands a worker the refund tool still gets `not_your_tool`. Two layers, each catching what the other misses: defence in depth.
+
+**Allow / deny / needs approval.** Three outcomes, not two. `deny` is a firm no ("outside the 30-day window"); the model explains it and doesn't retry. `needs_approval` means "maybe, but not by a machine": nothing happens yet and a person decides. That third answer is what lets the limit be strict without making customers wait for every small refund.
+
+**Policy as data.** The numbers and lists (which agent may use which tool, ₹2,000, 30 days, what always needs a person) are a `PolicyRules` object stored per tenant in `policies.rules`. The engine `check()` is fixed code that reads them. Change the row, and the next run decides differently with no deploy: the live test did exactly that. Each tool call records the rules' `version`, so an audit can say which rules were in force.
+
+**Facts from code, not from the model.** The model's arguments say what it *wants* (order, amount, reason). Whether that's allowed depends on what was paid and when the order was delivered, and the policy asks the store, never the model. "It was delivered yesterday" in the model's reason changes nothing. For the same reason code converts rupees to paise, not the model.
+
+**Fail closed.** When the policy can't decide (no rules for the tenant, invalid rules, the store down while fetching facts, a bug in the check), the answer is no. Failing open would turn every outage into a refund machine.
+
+**Idempotency across retries.** A resumed run (5.2) repeats the step that was cut off, model call included, so call ids change. The refund key is `{run id}:{order}`: the same for the whole run, so the store refunds an order at most once per run, however often the step repeats.
+
+**Testing policies.** Because `check()` is pure, the rules are one table of cases: agent, tool, arguments, facts → decision and rule, including the edges (exactly ₹2,000, day 30 vs day 31). Then a spy tool proves the gate: on `deny`, `needs_approval` or a crashing policy, the tool's code never runs. Then the real tools over the fake store prove that no request reaches store-api unless the decision was `allow`.
+
+**What live testing found.** First, a delegation cap, not the policy, stopped the refund: the manager spent its 3 delegations before reaching `refund_desk`, so the guidance got sharper. Second, the model repeated the internal rule name to the customer, so rule names now stay in the audit and out of what the model reads.
+
+### Test yourself
+1. Why isn't "never refund more than ₹2,000" in the prompt enough? What does the prompt still do?
+2. Why does the check sit in `run_tool`, and why is `policy` a required argument with no default?
+3. A worker is offered only its own tools. Why check its tool list again on every call?
+4. What is the difference between `deny` and `needs_approval`, and what should the model tell the customer for each?
+5. What does "policy as data" buy, and what is recorded on each tool call so an audit can say which rules decided?
+6. The model asks to refund ₹500 "because it was delivered yesterday". Where do the delivery date and the refundable amount actually come from?
+7. What does "fail closed" mean here? Name three situations where it applies.
+8. Why is the refund's idempotency key built from the run id and the order, not from the tool call's id?
+9. Why is `check()` written with no I/O, and how does that shape its tests?
+10. Why doesn't the model get to see the name of the rule that refused it?

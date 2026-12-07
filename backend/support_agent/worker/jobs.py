@@ -20,6 +20,10 @@ Why each step is safe to repeat:
   run that was cut off (abandoned, or queued again after a failure) continues from its
   last checkpoint instead of starting over. Only the interrupted step runs again.
 
+- **Policy** (Step 6.1): the claim also loads the tenant's policy rules, and every tool
+  call's decision is written to `tool_calls` as it happens, each in its own short
+  session. A tenant without valid rules gets none: every tool is denied (fail closed).
+
 - **Live updates** (Step 5.3): the run's status, each finished node and the reply are
   published to the conversation's Redis stream, each after the database has it. Best
   effort: a publish that fails is logged and skipped, never a reason to fail the run.
@@ -34,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Literal, Protocol
 
+from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -48,6 +53,9 @@ from support_agent.db.models import (
     Message,
     MessageSender,
     Tenant,
+    TenantPolicy,
+    ToolCall,
+    ToolCallStatus,
 )
 from support_agent.db.session import tenant_session
 from support_agent.events import (
@@ -58,6 +66,7 @@ from support_agent.events import (
     StepCallback,
     StepEvent,
 )
+from support_agent.policy import NO_RULES, PolicyRules, Recorder, ToolCallRecord
 from support_agent.queue import JobQueue, Received
 
 logger = logging.getLogger(__name__)
@@ -75,14 +84,29 @@ Outcome = Literal[
 MAX_ERROR_LENGTH = 2000
 
 
+@dataclass(frozen=True)
+class RunPolicy:
+    """What the agents need for the policy engine (Step 6.1): the tenant's rules, where to
+    record each decision, and the run's id for refund idempotency keys."""
+
+    rules: PolicyRules
+    record: Recorder
+    run_key: str
+
+
 class AgentRunner(Protocol):
     """Answers one customer message for a tenant, saving its progress under `thread_id`
-    (Step 5.2) and awaiting `on_step(agent, node)` as each node finishes (Step 5.3). The
-    real one runs the triage graph against the tenant's store (worker/runner.py); tests
-    pass a fake."""
+    (Step 5.2), awaiting `on_step(agent, node)` as each node finishes (Step 5.3) and
+    checking every tool call against `policy` (Step 6.1). The real one runs the triage
+    graph against the tenant's store (worker/runner.py); tests pass a fake."""
 
     async def __call__(
-        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+        self,
+        question: str,
+        tenant: Tenant,
+        thread_id: str,
+        on_step: StepCallback,
+        policy: RunPolicy,
     ) -> AgentResult: ...
 
 
@@ -91,6 +115,8 @@ class Claimed:
     question: str
     tenant: Tenant
     conversation_id: uuid.UUID
+    rules: PolicyRules = NO_RULES
+    policy_version: int | None = None
 
 
 @dataclass
@@ -124,10 +150,14 @@ class JobHandler:
         async def on_step(agent: str, node: str) -> None:
             await publish(StepEvent(run_id=run_id, agent=agent, node=node))
 
+        async def record(call: ToolCallRecord) -> None:
+            await self.record_tool_call(tenant_id, run_id, claim.policy_version, call)
+
+        policy = RunPolicy(claim.rules, record, run_key=str(run_id))
         await publish(RunEvent(run_id=run_id, status="started"))
         try:
             thread_id = thread_id_for(job.tenant_id, job.agent_run_id)
-            result = await self.run_agents(claim.question, claim.tenant, thread_id, on_step)
+            result = await self.run_agents(claim.question, claim.tenant, thread_id, on_step, policy)
         except Exception as exc:
             last = received.receive_count >= self.max_receives
             await self.record_failure(job.tenant_id, job.agent_run_id, exc, last=last)
@@ -176,8 +206,51 @@ class JobHandler:
             run = await session.get_one(AgentRun, run_id)
             trigger = await session.get_one(Message, run.trigger_message_id)
             tenant = await session.get_one(Tenant, tenant_id)
+            rules, version = await self.load_rules(session, tenant_id)
             await session.commit()
-            return Claimed(trigger.content, tenant, run.conversation_id)
+            return Claimed(trigger.content, tenant, run.conversation_id, rules, version)
+
+    async def load_rules(
+        self, session: AsyncSession, tenant_id: uuid.UUID
+    ) -> tuple[PolicyRules, int | None]:
+        """The tenant's rules and their version. Missing or invalid rules mean no rules:
+        the agents still answer, but every tool is denied (fail closed)."""
+        row = await session.scalar(select(TenantPolicy))  # the tenant filter applies
+        if row is None:
+            logger.error("Tenant %s has no policy rules; denying every tool", tenant_id)
+            return NO_RULES, None
+        try:
+            return PolicyRules.model_validate(row.rules), row.version
+        except ValidationError:
+            logger.exception("Tenant %s has invalid policy rules; denying every tool", tenant_id)
+            return NO_RULES, row.version
+
+    async def record_tool_call(
+        self,
+        tenant_id: uuid.UUID,
+        run_id: uuid.UUID,
+        version: int | None,
+        call: ToolCallRecord,
+    ) -> None:
+        """One tool call and its policy decision, for the audit trail. Its own commit, so
+        the record stays even if the run fails later."""
+        async with tenant_session(tenant_id, factory=self.sessions) as session:
+            session.add(
+                ToolCall(
+                    agent_run_id=run_id,
+                    agent_name=call.agent,
+                    tool_name=call.tool,
+                    arguments=call.arguments,
+                    result=call.result,
+                    status=ToolCallStatus(call.status),
+                    policy_decision=call.decision,
+                    policy_rule=call.rule,
+                    policy_version=version,
+                    started_at=call.started_at,
+                    finished_at=call.finished_at,
+                )
+            )
+            await session.commit()
 
     async def save(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult

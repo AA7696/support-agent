@@ -6,13 +6,13 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 5.3 (Redis Streams and SSE), 2026-12-07.
+**Last updated:** after Step 6.1 (Policy engine), 2026-12-07.
 
 ---
 
 ## 1. The whole system today
 
-A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
+A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. Every tool call passes the policy engine first, which reads the tenant's rules from the `policies` table, asks the store for the facts behind a cancel or a refund, and writes each decision to `tool_calls`. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
 ```mermaid
 flowchart LR
@@ -27,6 +27,7 @@ flowchart LR
         worker["support-worker<br/>worker/main.py · jobs.py"]
         cli["support-agent-ask<br/>ask_cli.py"]
         agentgraph["Routed agent graph<br/>routed_agent.py"]
+        gate{"run_tool + policy engine<br/>policy.py<br/>allow · deny · needs_approval"}
         tools["Tools<br/>store_tools.py · tools.py"]
         client["StoreClient<br/>store_client.py (httpx2)"]
     end
@@ -40,7 +41,7 @@ flowchart LR
     openai(["OpenAI<br/>Responses API"])
 
     subgraph pg["Postgres 17 + pgvector (Docker)"]
-        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs … (tenant-scoped)")]
+        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs, tool_calls,<br/>policies … (tenant-scoped)")]
         ckpt[("checkpoint tables (same DB)<br/>checkpoints, checkpoint_writes …<br/>thread = tenant + run")]
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
@@ -51,13 +52,15 @@ flowchart LR
     api -->|"message + queued run"| supportdb
     api -->|"job: run id + tenant id"| sqs
     sqs -->|"long poll"| worker
-    worker -->|"claim run · save reply"| supportdb
+    worker -->|"claim run + tenant's rules ·<br/>save reply · one tool_calls row per decision"| supportdb
     worker --> agentgraph
     dev -->|question| cli --> agentgraph
     agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
     agentgraph <-->|triage, manager, worker,<br/>merge, supervisor calls| openai
-    agentgraph --> tools --> client
-    client -->|"GET /orders/{n}<br/>/shipments · /payments"| sapi --> storedb
+    agentgraph -->|every tool call| gate
+    gate -->|allow only| tools --> client
+    gate -->|"facts for an action:<br/>shipments, payments"| client
+    client -->|"GET /orders/{n}<br/>/shipments · /payments<br/>POST /cancel · /refunds (Idempotency-Key)"| sapi --> storedb
 
     staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps"| api
     api -->|"list a run's checkpoints"| ckpt
@@ -88,12 +91,13 @@ sequenceDiagram
     A-->>C: 202 Accepted (ids) · 503 if the send failed (run marked failed)
     W->>Q: receive (long poll, up to 20 s)
     Q-->>W: job (hidden from others for 300 s)
-    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned)
+    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned) · load the tenant's policy rules
     W->>R: run started
     Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
-    W->>G: run_routed(message, tenant's store tools, thread tenant:{t}:run:{r})
+    W->>G: run_routed(message, tenant's store tools, policy, thread tenant:{t}:run:{r})
     Note over G: reads the thread first: nothing saved → start with the message;<br/>pending nodes → resume from the last checkpoint (resumes + 1);<br/>finished → return the saved result
     G->>DB: checkpoint after every step (durability sync)
+    G->>DB: each tool call's decision (tool_calls, as it happens)
     G-->>W: on_step(agent, node) as each node finishes
     W->>R: step (main/triage, billing/manager, billing/payments/tools …)
     G-->>W: AgentResult
@@ -139,7 +143,7 @@ The two `Send` branches run **at the same time**. `merge` runs once per round, a
 
 ## 4. Inside a department
 
-Each department is the same shape: a manager with no tools that decides, and workers that each have two tools. A worker sees only its task, never the customer's message.
+Each department is the same shape: a manager with no tools that decides, and workers that each have two tools. A worker sees only its task, never the customer's message. Every tool call a worker makes is checked by the policy engine under the worker's label (e.g. `billing.refund_desk`), see §5.
 
 ```mermaid
 flowchart LR
@@ -158,31 +162,47 @@ On a retry the manager reads the supervisor's feedback (its previous reply and t
 |---|---|---|
 | Orders | tracking | `lookup_order`, `track_shipment` |
 | Orders | order_help | `lookup_order`, `search_policy` |
+| Orders | cancellations | `lookup_order`, `cancel_order` (action) |
 | Billing | payments | `lookup_order`, `get_payments` |
 | Billing | refunds | `track_shipment`, `search_policy` |
+| Billing | refund_desk | `get_payments`, `issue_refund` (action) |
 
-## 5. A tool call down to the store
+The single agent of `--engine graph|hand` (label `assistant`) is offered only the four read tools.
+
+## 5. A tool call through the policy, down to the store
+
+A refund, the longest path. A read tool skips the facts (it is allowed if the agent's list has it); an unknown tool or bad arguments never reach the policy.
 
 ```mermaid
 sequenceDiagram
-    participant W as Worker (LangGraph agent)
+    participant W as Worker (billing.refund_desk)
+    participant R as run_tool (hand_loop.py)
+    participant P as StorePolicy (policy.py)
     participant T as Tool (store_tools.py)
     participant C as StoreClient
     participant S as store-api :8001
-    participant DB as store DB
+    participant DB as support DB
 
-    W->>T: lookup_order({"order_number": "ORD-10007"})
-    T->>C: get_order("ORD-10007")
-    Note over C: token resolved from the tenant's<br/>reference (STORE_API_TOKEN)
-    C->>S: GET /orders/ORD-10007 (Bearer token, 3 s connect / 10 s total)
-    S->>DB: SELECT order, items, customer
-    DB-->>S: rows
-    S-->>C: 200 JSON · 404 · error
-    C-->>T: dict · OrderNotFound · StoreUnavailable
-    T-->>W: shaped text: rupees, Indian dates,<br/>no contact details (or a safe error message)
+    W->>R: issue_refund({"order_number": "ORD-10008", "amount_rupees": 699, "reason": …})
+    R->>R: parse arguments (amount_paise 69900, computed by code)
+    R->>P: decide("billing.refund_desk", "issue_refund", args)
+    P->>C: facts: get_shipments, get_payments
+    C->>S: GET /orders/ORD-10008/shipments · /payments
+    S-->>C: delivered 2026-12-05 · ₹1,248 refundable
+    Note over P: check(rules, …): may this agent? always approve?<br/>anything left? delivered? within 30 days? ≤ ₹2,000?<br/>no facts or a crash → deny (fail closed)
+    P-->>R: allow · within_refund_rules
+    R->>T: run(args)
+    T->>C: create_refund(ORD-10008, 69900, reason, key "{run id}:ORD-10008")
+    C->>S: POST /orders/ORD-10008/refunds (Idempotency-Key)
+    S-->>C: 201 refund · 409 conflict · error
+    C-->>T: dict · StoreConflict · StoreUnavailable
+    T-->>R: "₹699 refunded" (or our own words for a 409)
+    R->>DB: tool_calls row: decision, rule, rules version, status, result
+    R-->>W: result
+    Note over R,W: deny → {"error": "policy_denied", reason} · needs_approval →<br/>{"error": "needs_approval", "nothing has been done yet"}:<br/>the tool never runs, the row says rejected
 ```
 
-`search_policy` never leaves the process: the policies are text in `tools.py`.
+`search_policy` never leaves the process: the policies the customer reads are text in `tools.py`. The rules the engine enforces are data in the `policies` table.
 
 ## 6. A staff request to support-api
 
@@ -214,9 +234,10 @@ flowchart LR
     wk -->|runs| agents["Agent graph<br/>triage → departments → merge"]
     agents -->|draft| sup["supervisor<br/>accuracy, tone, policy"]
     sup -->|"retry ≤ 2"| agents
-    sup -.->|"policy check (6.1)"| pol["policy engine"]
-    pol -.->|"risky action (6.2)"| human["human approval<br/>dashboard (7.3)"]
-    agents -->|tools| store["store-api"]
+    agents -->|"every tool call"| pol["policy engine<br/>tenant's rules"]
+    pol -->|"allow"| store["store-api"]
+    pol -.->|"needs_approval: pause (6.2)"| human["human approval<br/>dashboard (7.3)"]
+    human -.->|"approve → resume (6.2)"| store
     wk -->|"reply, run status"| pg[("Postgres")]
     wk -->|checkpoints| pg
     wk -->|events| redis["Redis Streams"]
@@ -235,3 +256,4 @@ flowchart LR
 | 5.1 | The two halves are joined. `POST /public/{slug}/messages` saves the message and a queued run, then sends a job (ids only) to SQS and returns 202. `support-worker` long-polls, claims the run, runs the graph, saves the reply (one per run) and deletes the job; failures are delivered again and end in the DLQ after 3 receives. New §2; old §2–§6 renumbered §3–§7; §7's queue and worker arrows are now built. |
 | 5.2 | The graph now saves a checkpoint after every step in Postgres, under one thread per run (`tenant:{t}:run:{r}`). A worker that reclaims an abandoned run resumes it from the last checkpoint instead of starting over. Staff can list a conversation's steps with `GET /conversations/{id}/steps`. §1 gains the checkpoint tables, §2 shows the resume, and §7's checkpoint arrow is now built. |
 | 5.3 | The worker publishes `run`, `step` and `reply` events to one Redis stream per conversation (best effort, after the database has them). `GET /conversations/{id}/events` streams them to staff as SSE, replaying from `Last-Event-ID` on reconnect, with a ping every 15 s. §1: Redis is no longer idle; §2 shows the publishing and the stream; §7's event arrows are now built (the dashboard and widget come in Phase 7). |
+| 6.1 | Every tool call goes through `run_tool`, which asks the policy engine first: the tenant's rules (new `policies` table) and, for an action, facts fetched from the store. Only `allow` runs the tool; each decision is a `tool_calls` row. Two actions exist now: `cancel_order` (Orders `cancellations`) and `issue_refund` (Billing `refund_desk`), sent as POSTs with an idempotency key. §1 gains the gate, §2 the rules and records, §4 the two workers, §5 is redrawn around the policy, §7's policy arrow is now built (approval stays planned for 6.2). |

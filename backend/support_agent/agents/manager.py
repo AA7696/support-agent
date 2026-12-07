@@ -43,13 +43,13 @@ class ManagerDecision(BaseModel):
 
 
 class OrdersDecision(ManagerDecision):
-    worker: Literal["tracking", "order_help"] | None = Field(
+    worker: Literal["tracking", "order_help", "cancellations"] | None = Field(
         description="With delegate: which worker. With reply: null."
     )
 
 
 class BillingDecision(ManagerDecision):
-    worker: Literal["payments", "refunds"] | None = Field(
+    worker: Literal["payments", "refunds", "refund_desk"] | None = Field(
         description="With delegate: which worker. With reply: null."
     )
 

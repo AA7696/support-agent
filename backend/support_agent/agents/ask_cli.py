@@ -9,6 +9,10 @@ or Billing department, where a manager delegates to workers (Step 4.2), or hande
 person. A supervisor checks each reply and can send it back (Step 4.4). `--engine graph`
 runs the single LangGraph agent (Step 3.2), `--engine hand` the hand-written loop (3.1).
 `--show-graph` prints the engine's graph as a Mermaid diagram and needs no key.
+
+Every tool call is checked by the policy engine (Step 6.1). The CLI has no database, so
+it uses the default rules (policy.DEFAULT_RULES), the same values demo-store starts with.
+Allowed actions really happen in the local store: a refund here is a refund there.
 """
 
 import argparse
@@ -21,7 +25,14 @@ from typing import TextIO
 from openai import APIError, AsyncOpenAI
 
 from support_agent.agents.graph_agent import draw_graph, run_agent_graph
-from support_agent.agents.hand_loop import AgentResult, Model, OpenAIModel, Step, run_agent
+from support_agent.agents.hand_loop import (
+    SINGLE_AGENT,
+    AgentResult,
+    Model,
+    OpenAIModel,
+    Step,
+    run_agent,
+)
 from support_agent.agents.manager import ManagerModel, ManagerTurn, OpenAIManagerModel
 from support_agent.agents.routed_agent import draw_routed_graph, run_routed
 from support_agent.agents.store_client import (
@@ -35,6 +46,7 @@ from support_agent.agents.supervisor import OpenAISupervisorModel, Review, Super
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import OpenAITriageModel, TriageModel
 from support_agent.config import settings
+from support_agent.policy import DEFAULT_RULES, Policy, StorePolicy, allowed_tools
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -133,7 +145,9 @@ def print_step(step: Step, out: TextIO) -> None:
         print(f"   says: {short(step.text)}", file=out)
     for run in step.tool_runs:
         mark = "✓" if run.ok else "✗"
-        print(f"   {mark} {run.name}({run.arguments})", file=out)
+        # Only refusals are worth a label: "allow" is what every working call got.
+        verdict = f"  [{run.decision}: {run.rule}]" if run.decision not in ("", "allow") else ""
+        print(f"   {mark} {run.name}({run.arguments}){verdict}", file=out)
         print(f"     → {short(run.output)}", file=out)
     if step.agent == "merge":
         print("   merges the departments' replies into one", file=out)
@@ -220,6 +234,8 @@ async def ask(
     triage_model: TriageModel | None = None,
     manager_model: ManagerModel | None = None,
     supervisor_model: SupervisorModel | None = None,
+    *,
+    policy: Policy,
 ) -> AgentResult:
     if args.engine == "triage":
         if triage_model is None or manager_model is None or supervisor_model is None:
@@ -231,6 +247,7 @@ async def ask(
             model=model,
             supervisor_model=supervisor_model,
             tools=tools,
+            policy=policy,
             max_steps=args.max_steps,
             max_delegations=args.max_delegations,
             max_retries=args.max_retries,
@@ -238,7 +255,9 @@ async def ask(
         )
     else:
         run = run_agent_graph if args.engine == "graph" else run_agent
-        result = await run(args.question, model=model, tools=tools, max_steps=args.max_steps)
+        result = await run(
+            args.question, model=model, tools=tools, policy=policy, max_steps=args.max_steps
+        )
     print_trace(result, out)
     return result
 
@@ -271,7 +290,19 @@ def main(argv: list[str] | None = None) -> int:
     async def run() -> None:
         async with StoreClient(settings.store_api_url, store_token) as store:
             tools = make_tools(store)
-            await ask(args, model, tools, sys.stdout, triage_model, manager_model, supervisor_model)
+            if args.engine != "triage":  # one agent: offered only what it may use
+                tools = allowed_tools(DEFAULT_RULES, SINGLE_AGENT, tools)
+            policy = StorePolicy(DEFAULT_RULES, store)
+            await ask(
+                args,
+                model,
+                tools,
+                sys.stdout,
+                triage_model,
+                manager_model,
+                supervisor_model,
+                policy=policy,
+            )
 
     try:
         asyncio.run(run())

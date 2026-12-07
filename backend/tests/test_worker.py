@@ -204,7 +204,9 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
     from openai import AsyncOpenAI
 
     from support_agent.db.models import Tenant
+    from support_agent.policy import DEFAULT_RULES
     from support_agent.worker import runner
+    from support_agent.worker.jobs import RunPolicy
 
     seen: dict[str, Any] = {}
 
@@ -220,16 +222,23 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
     async with AsyncOpenAI(api_key="sk-test") as client:
         on_step = AsyncMock()
         graph_runner = runner.GraphRunner(client, "the saver")  # type: ignore[arg-type]
-        result = await graph_runner("Where?", tenant, "thread-1", on_step)
+        record = AsyncMock()
+        policy = RunPolicy(DEFAULT_RULES, record, run_key="run-1")
+        result = await graph_runner("Where?", tenant, "thread-1", on_step, policy)
 
     assert result.answer == "ok"
     assert seen["question"] == "Where?"
     assert sorted(seen["tools"]) == [
+        "cancel_order",
         "get_payments",
+        "issue_refund",
         "lookup_order",
         "search_policy",
         "track_shipment",
     ]
+    # The tenant's rules, with facts from the same store, recording to the job (Step 6.1).
+    assert seen["policy"].rules is DEFAULT_RULES
+    assert seen["policy"].recorder is record
     assert (seen["max_retries"], seen["max_steps"]) == (
         settings.supervisor_max_retries,
         settings.agent_max_steps,

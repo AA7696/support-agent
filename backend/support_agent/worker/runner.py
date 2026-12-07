@@ -4,7 +4,8 @@ The store's URL and the reference to its token come from the tenant's row (D-030
 one worker can serve every tenant. The models and limits come from the settings, as in
 `support-agent-ask`. Every step is checkpointed under the run's thread (Step 5.2), so a
 run that was cut off continues where it stopped, and each finished node is reported to
-`on_step` for the live updates (Step 5.3).
+`on_step` for the live updates (Step 5.3). Every tool call is checked against the
+tenant's policy rules, with facts from the same store, and recorded (Step 6.1).
 """
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -20,6 +21,8 @@ from support_agent.agents.triage import OpenAITriageModel
 from support_agent.config import settings
 from support_agent.db.models import Tenant
 from support_agent.events import StepCallback
+from support_agent.policy import StorePolicy
+from support_agent.worker.jobs import RunPolicy
 
 
 class GraphRunner:
@@ -31,7 +34,12 @@ class GraphRunner:
         self.supervisor_model = OpenAISupervisorModel(client, settings.supervisor_model)
 
     async def __call__(
-        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+        self,
+        question: str,
+        tenant: Tenant,
+        thread_id: str,
+        on_step: StepCallback,
+        policy: RunPolicy,
     ) -> AgentResult:
         token = resolve_secret(tenant.store_api_token_ref)
         async with StoreClient(tenant.store_api_url, token) as store:
@@ -41,7 +49,8 @@ class GraphRunner:
                 manager_model=self.manager_model,
                 model=self.model,
                 supervisor_model=self.supervisor_model,
-                tools=make_tools(store),
+                tools=make_tools(store, run_key=policy.run_key),
+                policy=StorePolicy(policy.rules, store, recorder=policy.record),
                 max_steps=settings.agent_max_steps,
                 max_delegations=settings.manager_max_delegations,
                 max_retries=settings.supervisor_max_retries,

@@ -45,7 +45,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
 from support_agent.agents.departments import DEPARTMENTS, build_department
-from support_agent.agents.graph_agent import _UnusedModel
+from support_agent.agents.graph_agent import DrawingPolicy, _UnusedModel
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
     AgentResult,
@@ -66,6 +66,7 @@ from support_agent.agents.supervisor import (
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Department, Plan, TriageModel, TriageTurn, plan
 from support_agent.events import StepCallback, agent_label
+from support_agent.policy import Policy
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,7 @@ def build_routed_graph(
     supervisor_model: SupervisorModel,
     *,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     max_delegations: int,
     max_retries: int,
@@ -295,6 +297,7 @@ def build_routed_graph(
             manager_model,
             model,
             tools=tools,
+            policy=policy,
             max_steps=max_steps,
             max_delegations=max_delegations,
             today=today,
@@ -320,6 +323,7 @@ async def run_routed(
     model: Model,
     supervisor_model: SupervisorModel,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     max_delegations: int,
     max_retries: int,
@@ -352,6 +356,7 @@ async def run_routed(
         model,
         supervisor_model,
         tools=tools,
+        policy=policy,
         max_steps=max_steps,
         max_delegations=max_delegations,
         max_retries=max_retries,
@@ -436,6 +441,7 @@ def draw_routed_graph() -> str:
         _UnusedModel(),
         _UnusedSupervisor(),
         tools={},
+        policy=DrawingPolicy(),
         max_steps=1,
         max_delegations=1,
         max_retries=1,

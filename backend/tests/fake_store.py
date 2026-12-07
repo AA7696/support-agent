@@ -4,6 +4,7 @@
 The live tests (`-m store`, `-m live`) check the real store-api answers in these shapes.
 """
 
+import json
 import re
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -14,6 +15,13 @@ import httpx2
 from support_agent.agents.store_client import StoreClient
 from support_agent.agents.store_tools import make_tools
 from support_agent.agents.tools import Tool
+from support_agent.policy import (
+    DEFAULT_RULES,
+    PolicyRules,
+    Recorder,
+    StorePolicy,
+    allowed_tools,
+)
 
 TODAY = date(2026, 12, 6)
 TOKEN = "test-store-token"
@@ -157,8 +165,9 @@ def error(status: int, code: str, message: str) -> httpx2.Response:
 
 
 def store_handler(requests: list[httpx2.Request] | None = None) -> Handler:
-    """Answers like store-api: bearer token, the three read endpoints, 404 for unknown
-    orders. Every request is recorded in `requests` if given."""
+    """Answers like store-api: bearer token, the three read endpoints and the two actions
+    the tools use (cancel, refund), 404 for unknown orders, 409 when the order's state
+    doesn't allow an action. Every request is recorded in `requests` if given."""
     data = story_orders()
 
     def handle(request: httpx2.Request) -> httpx2.Response:
@@ -166,15 +175,56 @@ def store_handler(requests: list[httpx2.Request] | None = None) -> Handler:
             requests.append(request)
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return error(401, "invalid_token", "Missing or invalid service token")
-        match = re.fullmatch(r"/orders/([^/]+)(?:/(shipments|payments))?", request.url.path)
-        if request.method != "GET" or match is None:
+        path = request.url.path
+        if request.method == "POST":
+            match = re.fullmatch(r"/orders/([^/]+)/(cancel|refunds)", path)
+        else:
+            match = re.fullmatch(r"/orders/([^/]+)(?:/(shipments|payments))?", path)
+        if request.method not in ("GET", "POST") or match is None:
             return error(404, "not_found", "Not found")
         number, part = match.group(1).upper(), match.group(2) or "order"
         if number not in data:
             return error(404, "order_not_found", f"No order {number!r}")
+        if part == "cancel":
+            return cancel(data[number])
+        if part == "refunds":
+            return refund(data[number], json.loads(request.content))
         return httpx2.Response(200, json=data[number][part])
 
     return handle
+
+
+def cancel(story: dict[str, Any]) -> httpx2.Response:
+    order, payments = story["order"], story["payments"]
+    if order["status"] in ("shipped", "delivered"):
+        return error(409, "cannot_cancel", "Already shipped")
+    amount = payments["refundable_paise"]
+    return httpx2.Response(
+        200,
+        json={
+            "order_number": order["order_number"],
+            "status": "cancelled",
+            "refund": _payment("REF-C", "refund", amount, 0, "Cancelled") if amount else None,
+        },
+    )
+
+
+def refund(story: dict[str, Any], body: dict[str, Any]) -> httpx2.Response:
+    payments = story["payments"]
+    left = payments["refundable_paise"]
+    amount = body.get("amount_paise") or left
+    if left == 0:
+        return error(409, "nothing_to_refund", "Nothing to refund")
+    if amount > left:
+        return error(409, "exceeds_refundable", "Too much")
+    return httpx2.Response(
+        201,
+        json={
+            "order_number": payments["order_number"],
+            "refund": _payment("REF-NEW", "refund", amount, 0, body["reason"]),
+            "refundable_paise": left - amount,
+        },
+    )
 
 
 def fake_store(handler: Handler | None = None, token: str = TOKEN) -> StoreClient:
@@ -184,3 +234,17 @@ def fake_store(handler: Handler | None = None, token: str = TOKEN) -> StoreClien
 def fake_tools(handler: Handler | None = None) -> dict[str, Tool]:
     """The real tools, reading from the fake store."""
     return make_tools(fake_store(handler))
+
+
+def fake_read_tools(handler: Handler | None = None) -> dict[str, Tool]:
+    """What a single agent (Steps 3.1-3.3) is offered: the read-only tools."""
+    return allowed_tools(DEFAULT_RULES, "assistant", fake_tools(handler))
+
+
+def fake_policy(
+    handler: Handler | None = None,
+    rules: PolicyRules = DEFAULT_RULES,
+    recorder: Recorder | None = None,
+) -> StorePolicy:
+    """The real policy engine with the default rules, its facts from the fake store."""
+    return StorePolicy(rules, fake_store(handler), today=TODAY, recorder=recorder)

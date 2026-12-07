@@ -30,7 +30,8 @@ from support_agent.agents.hand_loop import (
 from support_agent.agents.store_client import SecretNotFound
 from support_agent.agents.tools import POLICIES, SEARCH_POLICY, PolicyTopic, SearchPolicyArgs, Tool
 from support_agent.config import settings
-from tests.fake_store import TODAY, fake_tools
+from support_agent.policy import StorePolicy
+from tests.fake_store import TODAY, fake_policy, fake_read_tools, fake_tools
 
 pytestmark = pytest.mark.anyio
 
@@ -89,7 +90,12 @@ async def run(
     tools: dict[str, Tool] | None = None,
 ) -> AgentResult:
     return await run_agent(
-        question, model=model, tools=tools or fake_tools(), max_steps=max_steps, today=TODAY
+        question,
+        model=model,
+        tools=tools or fake_read_tools(),
+        policy=fake_policy(),
+        max_steps=max_steps,
+        today=TODAY,
     )
 
 
@@ -195,7 +201,7 @@ async def test_a_crashing_tool_is_reported_without_internal_details(
 ) -> None:
     model = ScriptedModel(wants(("lookup_order", {"order_number": "ORD-10002"})), answer("Sorry"))
     with caplog.at_level(logging.ERROR):
-        result = await run(model, tools=fake_tools(exploding))
+        result = await run(model, tools=fake_read_tools(exploding))
     run_ = result.steps[0].tool_runs[0]
     assert not run_.ok
     assert json.loads(run_.output) == {"error": "tool_failed", "message": "The tool failed"}
@@ -338,7 +344,7 @@ async def test_command_prints_each_step_and_the_answer() -> None:
     )
     out = io.StringIO()
     args = ask_cli.parse_args(["Where is ORD-10002?", "--engine", "hand"])
-    await ask_cli.ask(args, model, fake_tools(), out)
+    await ask_cli.ask(args, model, fake_tools(), out, policy=fake_policy())
     text = out.getvalue()
     assert "── step 1 (100 in / 10 out tokens)" in text
     assert "says: Let me check that for you." in text
@@ -367,6 +373,8 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
         triage_model: Any,
         manager: Any,
         supervisor: Any,
+        *,
+        policy: Any,
     ) -> None:
         seen.update(
             question=args.question,
@@ -392,7 +400,15 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
         "supervisor_model": "s",
         "retries": 1,
         "steps": 3,
-        "tools": ["get_payments", "lookup_order", "search_policy", "track_shipment"],
+        # Triage: every tool exists; each worker is offered its own, the policy decides.
+        "tools": [
+            "cancel_order",
+            "get_payments",
+            "issue_refund",
+            "lookup_order",
+            "search_policy",
+            "track_shipment",
+        ],
     }
 
 
@@ -411,7 +427,7 @@ def test_command_needs_the_store_token(
 def test_command_reports_api_errors_in_one_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def refused(*args: Any) -> None:
+    async def refused(*args: Any, **kwargs: Any) -> None:
         raise APIConnectionError(request=httpx2.Request("POST", "https://api.openai.com"))
 
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
@@ -432,12 +448,13 @@ def test_one_model_call_is_singular() -> None:
 
 @pytest.mark.live
 async def test_live_agent_looks_up_the_order(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     result = await run_agent(
         "Where is my order ORD-10002?",
         model=OpenAIModel(openai_client, settings.openai_model),
         tools=live_tools,
+        policy=live_policy,
         max_steps=settings.agent_max_steps,
     )
     assert result.stop_reason == "answered"

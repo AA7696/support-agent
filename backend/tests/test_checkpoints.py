@@ -30,7 +30,7 @@ from support_agent.queue import Job
 from support_agent.worker.jobs import JobHandler
 from tests.conftest import Staff, TwoTenants, login
 from tests.fake_queue import FakeQueue
-from tests.fake_store import TODAY, fake_tools
+from tests.fake_store import TODAY, fake_policy, fake_tools
 from tests.fake_supervisor import ScriptedSupervisor, retry
 from tests.test_departments import ScriptedManager, delegate, reply
 from tests.test_hand_loop import ScriptedModel, answer, wants
@@ -94,6 +94,7 @@ class Scenario:
             model=ModelsByInstructions({"payments worker": self.payments, MERGE: self.merge}),  # type: ignore[dict-item]
             supervisor_model=self.supervisor,
             tools=fake_tools(),
+            policy=fake_policy(),
             max_steps=6,
             max_delegations=3,
             max_retries=2,
@@ -259,7 +260,9 @@ async def test_the_worker_resumes_a_failed_run_on_its_next_delivery(
     run = await queued_run(two_tenants, two_tenants.a)
     scenario = Scenario()
 
-    async def agents(question: str, tenant: Tenant, thread_id: str, on_step: Any) -> AgentResult:
+    async def agents(
+        question: str, tenant: Tenant, thread_id: str, on_step: Any, policy: Any
+    ) -> AgentResult:
         return await scenario.run(checkpointer, thread_id)
 
     queue = FakeQueue()

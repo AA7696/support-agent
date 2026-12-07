@@ -4,6 +4,7 @@ arrives twice or the agents fail. Real database (rolled back), fake queue, fake 
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import func, select
@@ -17,11 +18,16 @@ from support_agent.db.models import (
     ConversationStatus,
     Message,
     MessageSender,
+    PolicyDecision,
     Tenant,
+    TenantPolicy,
+    ToolCall,
+    ToolCallStatus,
 )
 from support_agent.events import EventPublisher, NoEvents, ReplyEvent, StepCallback
+from support_agent.policy import DEFAULT_RULES, NO_RULES, ToolCallRecord
 from support_agent.queue import Job
-from support_agent.worker.jobs import JobHandler
+from support_agent.worker.jobs import JobHandler, RunPolicy
 from tests.conftest import TenantData, TwoTenants
 from tests.fake_events import RecordingEvents
 from tests.fake_queue import FakeQueue
@@ -33,17 +39,32 @@ class FakeAgents:
     """Answers with the given results in order (an exception: raised); records the calls.
     Before each, reports `steps` (agent, node) to on_step, as the graph does."""
 
-    def __init__(self, *results: AgentResult | Exception, steps: tuple[tuple[str, str], ...] = ()):
+    def __init__(
+        self,
+        *results: AgentResult | Exception,
+        steps: tuple[tuple[str, str], ...] = (),
+        tool_calls: tuple[ToolCallRecord, ...] = (),
+    ):
         self.results = list(results)
         self.steps = steps
+        self.tool_calls = tool_calls
         self.calls: list[tuple[str, str]] = []
         self.thread_ids: list[str] = []
+        self.policies: list[RunPolicy] = []
 
     async def __call__(
-        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+        self,
+        question: str,
+        tenant: Tenant,
+        thread_id: str,
+        on_step: StepCallback,
+        policy: RunPolicy,
     ) -> AgentResult:
         self.calls.append((question, tenant.slug))
         self.thread_ids.append(thread_id)
+        self.policies.append(policy)
+        for call in self.tool_calls:
+            await policy.record(call)
         for agent, node in self.steps:
             await on_step(agent, node)
         result = self.results.pop(0)
@@ -338,3 +359,81 @@ async def test_a_worker_that_lost_the_save_announces_nothing(setup: Setup) -> No
         await s.commit()
     await handler.handle(setup.queue.deliver(setup.job))
     assert events.summary() == ["run started"]
+
+
+# --- The policy engine (Step 6.1) ---------------------------------------------------------
+
+
+async def add_rules(
+    tenants: TwoTenants, data: TenantData, rules: dict[str, Any], version: int = 1
+) -> None:
+    async with tenants.session_for(data) as s:
+        s.add(TenantPolicy(rules=rules, version=version))
+        await s.commit()
+
+
+def refund_call(decision: PolicyDecision, rule: str, status: str) -> ToolCallRecord:
+    now = datetime.now(UTC)
+    return ToolCallRecord(
+        agent="billing.refund_desk",
+        tool="issue_refund",
+        arguments={"order_number": "ORD-10001", "amount_rupees": "2500", "amount_paise": 250000},
+        decision=decision,
+        rule=rule,
+        status=status,
+        result={"error": "needs_approval"},
+        started_at=now,
+        finished_at=now,
+    )
+
+
+async def test_the_run_gets_its_tenants_rules_and_its_id_as_refund_key(setup: Setup) -> None:
+    await add_rules(setup.tenants, setup.tenants.a, DEFAULT_RULES.model_dump(), version=3)
+    strict = DEFAULT_RULES.model_copy(update={"refund_auto_limit_paise": 1})
+    await add_rules(setup.tenants, setup.tenants.b, strict.model_dump())  # not a's
+    agents = FakeAgents(answered())
+    await setup.handler(agents).handle(setup.queue.deliver(setup.job))
+    [policy] = agents.policies
+    assert policy.rules == DEFAULT_RULES
+    assert policy.run_key == str(setup.job.agent_run_id)
+
+
+@pytest.mark.parametrize("rules", [None, {"tools_by_agent": {}, "refund_limit": 5}])
+async def test_missing_or_invalid_rules_deny_everything(
+    setup: Setup, rules: dict[str, Any] | None
+) -> None:
+    if rules is not None:
+        await add_rules(setup.tenants, setup.tenants.a, rules)
+    agents = FakeAgents(answered())
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "answered"
+    assert agents.policies[0].rules == NO_RULES
+
+
+async def test_each_decision_is_recorded_with_its_rule_and_version(setup: Setup) -> None:
+    await add_rules(setup.tenants, setup.tenants.a, DEFAULT_RULES.model_dump(), version=2)
+    call = refund_call(PolicyDecision.NEEDS_APPROVAL, "over_refund_limit", "rejected")
+    agents = FakeAgents(answered(), tool_calls=(call,))
+    await setup.handler(agents).handle(setup.queue.deliver(setup.job))
+
+    async with setup.tenants.session_for(setup.tenants.a) as s:
+        [row] = (await s.scalars(select(ToolCall))).all()
+    assert row.agent_run_id == setup.job.agent_run_id
+    assert (row.agent_name, row.tool_name) == ("billing.refund_desk", "issue_refund")
+    assert row.policy_decision == PolicyDecision.NEEDS_APPROVAL
+    assert (row.policy_rule, row.policy_version) == ("over_refund_limit", 2)
+    assert row.status == ToolCallStatus.REJECTED
+    assert row.arguments["amount_paise"] == 250000
+    assert row.result == {"error": "needs_approval"}
+    # Another tenant's session doesn't see it.
+    async with setup.tenants.session_for(setup.tenants.b) as s:
+        assert (await s.scalars(select(ToolCall))).all() == []
+
+
+async def test_a_record_stays_even_when_the_run_fails(setup: Setup) -> None:
+    call = refund_call(PolicyDecision.ALLOW, "within_refund_rules", "executed")
+    agents = FakeAgents(RuntimeError("model down"), tool_calls=(call,))
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "will_retry"
+    async with setup.tenants.session_for(setup.tenants.a) as s:
+        [row] = (await s.scalars(select(ToolCall))).all()
+    assert row.status == ToolCallStatus.EXECUTED  # the refund happened: the audit says so
+    assert row.policy_version is None  # this tenant had no rules row

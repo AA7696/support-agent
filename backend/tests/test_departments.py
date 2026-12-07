@@ -30,7 +30,8 @@ from support_agent.agents.store_tools import make_tools
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Category, Department, Request, Triage, TriageTurn
 from support_agent.config import settings
-from tests.fake_store import TODAY, fake_tools
+from support_agent.policy import StorePolicy
+from tests.fake_store import TODAY, fake_policy, fake_tools
 from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_hand_loop import ScriptedModel, answer, wants
 
@@ -75,6 +76,7 @@ async def run_department(
         manager,
         model,
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=max_delegations,
         today=TODAY,
@@ -148,8 +150,8 @@ def test_a_form_must_match_its_action(fields: dict[str, Any]) -> None:
 def test_manager_instructions_name_the_team_its_workers_and_the_date() -> None:
     text = manager_instructions(DEPARTMENTS["billing"], TODAY)
     assert "Billing team" in text
-    assert "- refunds: " in text and "- payments: " in text
-    assert "ask payments what can be refunded and refunds whether" in text
+    assert "- refunds: " in text and "- payments: " in text and "- refund_desk: " in text
+    assert "ask refund_desk to issue it" in text
     assert TODAY.isoformat() in text
     assert "{guidance}" not in manager_instructions(DEPARTMENTS["orders"], TODAY)
 
@@ -179,6 +181,7 @@ async def test_a_refund_request_flows_through_payments_and_refunds_workers() -> 
         model=model,
         supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=2,
@@ -291,6 +294,7 @@ async def test_private_department_state_stays_inside_the_subgraph() -> None:
         ScriptedModel(),
         ScriptedSupervisor(),
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=2,
@@ -326,6 +330,7 @@ async def test_the_result_counts_every_call_and_token() -> None:
         model=model,
         supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
+        policy=fake_policy(),
         max_steps=6,
         max_delegations=3,
         max_retries=2,
@@ -383,7 +388,14 @@ async def test_command_prints_managers_and_workers_in_order() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["Refund ORD-10001?"])
     await ask_cli.ask(
-        args, model, fake_tools(), out, FixedTriage("billing"), manager, ScriptedSupervisor()
+        args,
+        model,
+        fake_tools(),
+        out,
+        FixedTriage("billing"),
+        manager,
+        ScriptedSupervisor(),
+        policy=fake_policy(),
     )
     text = out.getvalue()
 
@@ -413,6 +425,7 @@ async def test_command_prints_a_failed_manager() -> None:
         FixedTriage("orders"),
         ScriptedManager(None),
         ScriptedSupervisor(),
+        policy=fake_policy(),
     )
     assert "failed (refused) → hand over" in out.getvalue()
 
@@ -440,7 +453,7 @@ async def test_the_drawing_manager_is_never_meant_to_run() -> None:
 
 @pytest.mark.live
 async def test_live_refund_question_reaches_the_refunds_worker(
-    live_tools: dict[str, Tool], openai_client: AsyncOpenAI
+    live_tools: dict[str, Tool], live_policy: StorePolicy, openai_client: AsyncOpenAI
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
     from support_agent.agents.supervisor import OpenAISupervisorModel
@@ -453,6 +466,7 @@ async def test_live_refund_question_reaches_the_refunds_worker(
         model=OpenAIModel(openai_client, settings.openai_model),
         supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
+        policy=live_policy,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
         max_retries=settings.supervisor_max_retries,

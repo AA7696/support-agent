@@ -1,6 +1,7 @@
 """StoreClient against a fake store-api (httpx2.MockTransport): every outcome the network
 can produce becomes a result, OrderNotFound or StoreUnavailable. Plus secret references."""
 
+import json
 import logging
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from support_agent.agents import store_client
 from support_agent.agents.store_client import (
     OrderNotFound,
     SecretNotFound,
+    StoreConflict,
     StoreUnavailable,
     resolve_secret,
 )
@@ -35,6 +37,29 @@ async def test_reads_shipments_and_payments() -> None:
         payments = await store.get_payments("ORD-10006")
     assert shipments["shipments"][0]["carrier"] == "Delhivery"
     assert payments["refundable_paise"] == 0
+
+
+async def test_refund_sends_the_amount_reason_and_idempotency_key() -> None:
+    requests: list[httpx2.Request] = []
+    async with fake_store(store_handler(requests)) as store:
+        result = await store.create_refund("ORD-10001", 50_000, "Damaged", "run-1:ORD-10001")
+        everything = await store.create_refund("ORD-10001", None, "Lost", "run-2:ORD-10001")
+    assert result["refundable_paise"] == 104_700
+    assert everything["refund"]["amount_paise"] == 154_700
+    first, second = requests
+    assert (first.method, first.url.path) == ("POST", "/orders/ORD-10001/refunds")
+    assert first.headers["Idempotency-Key"] == "run-1:ORD-10001"
+    assert json.loads(first.content) == {"amount_paise": 50_000, "reason": "Damaged"}
+    assert json.loads(second.content) == {"reason": "Lost"}  # no amount: all that's left
+
+
+async def test_cancel_and_409_conflicts() -> None:
+    async with fake_store() as store:
+        cancelled = await store.cancel_order("ORD-10003")
+        with pytest.raises(StoreConflict) as conflict:
+            await store.cancel_order("ORD-10002")
+    assert cancelled["status"] == "cancelled"
+    assert (conflict.value.code, conflict.value.message) == ("cannot_cancel", "Already shipped")
 
 
 async def test_404_is_order_not_found() -> None:

@@ -27,10 +27,11 @@ environment variables or the repo's `.env` (see `.env.example`).
 |---|---|
 | `support_agent/config.py` | Settings from the environment; nothing secret has a default |
 | `support_agent/db/base.py` | Base class, UUID / timestamp / tenant mixins |
-| `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
+| `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls, policies |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
 | `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). Departments as subgraphs: a manager (`manager.py`) delegating to workers with two tools each (`departments.py`, Step 4.2). Several requests in one message run their departments in parallel and are merged into one reply (`routed_agent.py`, Step 4.3). A supervisor (`supervisor.py`, Step 4.4) checks every reply against the tool results and sends it back at most twice before a person takes over. The ask command |
+| `support_agent/policy.py` | The policy engine (Step 6.1): `PolicyRules` (each tenant's rules, stored in `policies`), the pure `check()` deciding allow / deny / needs_approval, and `StorePolicy`, which fetches the facts for an action from the store, fails closed and records each decision in `tool_calls`. `hand_loop.run_tool()` asks it before every tool call |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | The worker process (Step 5.1): `main.py` checks what it needs and polls the queue, `jobs.py` handles one job safely even when it arrives twice, `runner.py` runs the triage graph against the tenant's store |
@@ -97,8 +98,10 @@ The agent reads the real store over HTTP, never by importing `store_api` (D-023)
   anything else (down, slow, bad token, 5xx) raises `StoreUnavailable` and is logged.
   `resolve_secret("STORE_API_TOKEN")` turns the tenant's token reference into the token
   (the environment first, then the repo's `.env`).
-- `store_tools.py`: `lookup_order`, `track_shipment`, `get_payments` (read-only; refunds
-  wait for Phase 6), plus `search_policy` from `tools.py`. Replies are reshaped for the
+- `store_tools.py`: `lookup_order`, `track_shipment`, `get_payments`, plus `search_policy`
+  from `tools.py`, and since Step 6.1 two actions, `cancel_order` and `issue_refund`
+  (idempotency key `{run id}:{order}`), which run only when the policy engine allows them.
+  The ask command uses the default rules: an allowed refund really happens in the local store. Replies are reshaped for the
   model: rupees, Indian dates, no email or street address. An unavailable store becomes a
   failed tool run with a safe message.
 - Offline tests use a fake store-api (`tests/fake_store.py`, `httpx2.MockTransport`).

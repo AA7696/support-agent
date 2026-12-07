@@ -26,6 +26,7 @@ from langgraph.graph.state import CompiledStateGraph
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
     INSTRUCTIONS,
+    SINGLE_AGENT,
     AgentResult,
     Model,
     ModelTurn,
@@ -34,6 +35,7 @@ from support_agent.agents.hand_loop import (
     run_tool,
 )
 from support_agent.agents.tools import Tool
+from support_agent.policy import Policy, PolicyResult, ToolCallRecord
 
 
 class AgentState(TypedDict):
@@ -53,16 +55,19 @@ def build_graph(
     model: Model,
     *,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     today: date,
     instructions: str = INSTRUCTIONS,
+    agent: str = SINGLE_AGENT,
 ) -> CompiledStateGraph[Any]:
     """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly.
-    `instructions` is a template with a {today} slot; each department has its own (4.1)."""
+    `instructions` is a template with a {today} slot; each department has its own (4.1).
+    Every tool call is checked by `policy` as `agent` (6.1)."""
     tool_schemas = [t.schema for t in tools.values()]
     instructions = instructions.format(today=today.isoformat())
 
-    async def agent(state: AgentState) -> dict[str, Any]:
+    async def agent_node(state: AgentState) -> dict[str, Any]:
         """Ask the model. With no tool requests, its reply is the answer and the run ends."""
         turn = await model.respond(
             instructions=instructions, history=state["messages"], tools=tool_schemas
@@ -87,7 +92,10 @@ def build_graph(
         steps afterwards: end with the hand-over reply, as the hand-written loop does."""
         turn = state["last_turn"]
         assert turn is not None  # the agent node always runs first
-        runs = [await run_tool(tools, request) for request in turn.tool_requests]
+        runs = [
+            await run_tool(tools, request, agent=agent, policy=policy)
+            for request in turn.tool_requests
+        ]
         outputs = [
             {"type": "function_call_output", "call_id": request.call_id, "output": run.output}
             for request, run in zip(turn.tool_requests, runs, strict=True)
@@ -107,7 +115,7 @@ def build_graph(
         return route
 
     builder = StateGraph(AgentState)
-    builder.add_node("agent", agent)
+    builder.add_node("agent", agent_node)
     builder.add_node("tools", tools_node)
     builder.add_edge(START, "agent")
     # The list names every possible target, so the diagram can draw the edges.
@@ -121,18 +129,22 @@ async def run_agent_graph(
     *,
     model: Model,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     today: date | None = None,
     instructions: str = INSTRUCTIONS,
+    agent: str = SINGLE_AGENT,
 ) -> AgentResult:
     """Answer one customer message through the graph. Same signature and result as
     hand_loop.run_agent(), so callers can't tell the two engines apart."""
     graph = build_graph(
         model,
         tools=tools,
+        policy=policy,
         max_steps=max_steps,
         today=today or date.today(),
         instructions=instructions,
+        agent=agent,
     )
     initial: AgentState = {
         "messages": [{"role": "user", "content": question}],
@@ -156,7 +168,19 @@ class _UnusedModel:
         raise RuntimeError("this graph is only for drawing")
 
 
+class DrawingPolicy:
+    """Stands in for the policy when a graph is only drawn: it allows nothing."""
+
+    async def decide(self, agent: str, tool: str, args: Any) -> PolicyResult:
+        raise RuntimeError("this graph is only for drawing")
+
+    async def record(self, call: ToolCallRecord) -> None:
+        raise RuntimeError("this graph is only for drawing")
+
+
 def draw_graph() -> str:
     """The graph as a Mermaid diagram (paste it into https://mermaid.live)."""
-    graph = build_graph(_UnusedModel(), tools={}, max_steps=1, today=date.today())
+    graph = build_graph(
+        _UnusedModel(), tools={}, policy=DrawingPolicy(), max_steps=1, today=date.today()
+    )
     return graph.get_graph().draw_mermaid()

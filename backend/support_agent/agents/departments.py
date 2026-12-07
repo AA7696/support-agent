@@ -50,6 +50,7 @@ from support_agent.agents.manager import (
 )
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Department
+from support_agent.policy import Policy
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,14 @@ DEPARTMENTS: dict[Department, DepartmentSetup] = {
                 "address, returning or replacing wrong or damaged items.",
                 ("lookup_order", "search_policy"),
             ),
+            "cancellations": WorkerSetup(
+                "Cancels an order the customer asked to cancel, if it hasn't shipped. "
+                "Anything paid is refunded automatically.",
+                ("lookup_order", "cancel_order"),
+            ),
         },
+        guidance="Ask cancellations to cancel only when the customer clearly asked to "
+        "cancel a specific order.",
     ),
     "billing": DepartmentSetup(
         team="Billing",
@@ -99,14 +107,22 @@ DEPARTMENTS: dict[Department, DepartmentSetup] = {
             "refunds": WorkerSetup(
                 "Checks whether an order qualifies for a return or refund: when it was "
                 "delivered, against the returns, refunds and damaged-or-lost policies. It "
-                "doesn't see payments and can't make refunds yet.",
+                "doesn't see payments and can't make refunds.",
                 ("track_shipment", "search_policy"),
+            ),
+            "refund_desk": WorkerSetup(
+                "Issues a refund the customer asked for: checks what can still be refunded "
+                "and refunds it. The store's rules decide whether it goes through, is "
+                "refused, or waits for a colleague's approval.",
+                ("get_payments", "issue_refund"),
             ),
         },
         # The returns window counts from delivery, which only track_shipment shows; the
         # amounts are in get_payments. Two workers, two tools each (D-002).
-        guidance="For a refund or return, ask payments what can be refunded and refunds "
-        "whether the order qualifies.",
+        guidance="For a refund: ask refunds once whether the order qualifies. If it does "
+        "and the customer asked for their money back, ask refund_desk to issue it, naming "
+        "the order, the amount and why; refund_desk sees the payments itself, so don't ask "
+        "payments first. For payment questions, ask payments.",
     ),
 }
 
@@ -127,8 +143,11 @@ When you reply:
 - Use only facts from the reports. Never invent order details, dates, amounts or
   policies. If a report says the system was unavailable or the order wasn't found, say so.
 - Be brief and friendly. Amounts are in rupees.
-- Nobody here can change anything yet. If the customer wants a refund, a cancellation or
-  a new address, explain the policy and say a colleague will take it from there.
+- Only the workers who say so can change anything, and the store's rules are checked in
+  code first. Report exactly what happened: done, refused (say why), or waiting for a
+  colleague's approval (then nothing has happened yet). Never say something was done
+  unless a report says so. Address changes aren't possible here: say a colleague will
+  take it from there.
 - For questions outside your team, say the right team will follow up."""
 
 WORKER_INSTRUCTIONS = """\
@@ -139,7 +158,9 @@ support. Today is {{today}}. Your job: {job}
 - Report only facts from the tools, briefly: order numbers, amounts and dates exactly as
   the tools gave them. Never invent anything.
 - If an order isn't found or a tool says the system is unavailable, report exactly that.
-- If the task needs a tool you don't have, say so instead of guessing."""
+- If the task needs a tool you don't have, say so instead of guessing.
+- If a tool says the request was refused or needs approval, report that exactly; don't
+  retry it in another way."""
 
 
 def manager_instructions(setup: DepartmentSetup, today: date) -> str:
@@ -215,11 +236,13 @@ def build_department(
     model: Model,
     *,
     tools: dict[str, Tool],
+    policy: Policy,
     max_steps: int,
     max_delegations: int,
     today: date,
 ) -> CompiledStateGraph[Any]:
-    """One department's compiled graph. Add it to a parent graph as a node."""
+    """One department's compiled graph. Add it to a parent graph as a node. Each worker's
+    tool calls are checked by `policy` under the worker's label, e.g. "billing.refunds"."""
     setup = DEPARTMENTS[name]
     instructions = manager_instructions(setup, today)
 
@@ -261,15 +284,18 @@ def build_department(
         async def node(state: DepartmentState) -> dict[str, Any]:
             decision = state.get("decision")
             assert decision is not None  # the edge only comes here after a delegation
-            # Only this worker's tools: the model is never even offered the others.
+            # Only this worker's tools: the model is never even offered the others. That is
+            # what it sees; what it may do is the policy's call, checked again in run_tool.
             own_tools = {t: tools[t] for t in setup.workers[worker_name].tool_names}
             result = await run_agent_graph(
                 decision.task,  # the task, not the customer's message
                 model=model,
                 tools=own_tools,
+                policy=policy,
                 max_steps=max_steps,
                 today=today,
                 instructions=template,
+                agent=label,
             )
             text = (
                 result.answer
