@@ -16,12 +16,13 @@ again with the critique; problems no single department owns re-run the merge. Th
 counts the retries, not the model: past the cap, the case goes to a person.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Self
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, model_validator
 
+from support_agent.agents.calls import NOT_MEASURED, CallInfo, CallTimer
 from support_agent.agents.hand_loop import DepartmentResult
 from support_agent.agents.triage import Department
 
@@ -99,6 +100,9 @@ class SupervisorTurn:
     input_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    call: CallInfo = field(
+        default=NOT_MEASURED, compare=False
+    )  # when, how long, which model (Step 7.2)
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,7 @@ class OpenAISupervisorModel:
         self.model = model
 
     async def review(self, *, instructions: str, messages: list[dict[str, Any]]) -> SupervisorTurn:
+        timer = CallTimer()
         response = await self.client.responses.parse(
             model=self.model,
             instructions=instructions,
@@ -139,6 +144,7 @@ class OpenAISupervisorModel:
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
             error=None if verdict else "refused",
+            call=timer.info(self.model, usage),
         )
 
 

@@ -10,11 +10,13 @@ A strict schema can't say "worker is required when action is delegate", so a val
 checks that; a form that breaks it fails like a refusal and the case is handed over.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Self
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, model_validator
+
+from support_agent.agents.calls import NOT_MEASURED, CallInfo, CallTimer
 
 
 class ManagerDecision(BaseModel):
@@ -66,6 +68,9 @@ class ManagerTurn:
     error: str | None = None
     agent: str = ""
     after_steps: int = 0
+    call: CallInfo = field(
+        default=NOT_MEASURED, compare=False
+    )  # when, how long, which model (Step 7.2)
 
 
 class ManagerModel(Protocol):
@@ -84,6 +89,7 @@ class OpenAIManagerModel:
     async def decide(
         self, *, instructions: str, messages: list[dict[str, Any]], form: type[ManagerDecision]
     ) -> ManagerTurn:
+        timer = CallTimer()
         response = await self.client.responses.parse(
             model=self.model,
             instructions=instructions,
@@ -98,4 +104,5 @@ class OpenAIManagerModel:
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
             error=None if decision else "refused",
+            call=timer.info(self.model, usage),
         )

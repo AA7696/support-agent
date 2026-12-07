@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 7.1 (Store page and chat widget), 2026-12-08.
+**Last updated:** after Step 7.2 (Inbox and conversation trace view), 2026-12-08.
 
 ---
 
@@ -18,17 +18,20 @@ Since Step 6.3 a message needs a customer token signed by the shop's site; the c
 
 Since Step 7.1 the customer uses the store page (`web/`, Next.js): it reads products and the customer's orders from store-api on its server, and its chat widget talks only to the page's own route handlers, which mint the customer token and pass messages, the conversation and its live stream on to support-api. The customer's stream has no flags and shows steps as plain sentences (§8).
 
+Since Step 7.2 staff use the dashboard in the same app: it keeps their login token in an httpOnly cookie and calls support-api on their behalf. The worker saves each run's trace (every layer, model call and tool call, with time, tokens and cost) to `trace_spans`, and every conversation change also goes to a tenant-wide inbox stream that keeps the inbox current (§7).
+
 ```mermaid
 flowchart LR
     subgraph people[People]
         cust["Customer<br/>(browser: store page + chat widget)"]
         dev["Developer at the terminal"]
-        staff["Support staff<br/>(curl / Swagger UI today;<br/>dashboard 7.2)"]
+        staff["Support staff<br/>(browser: dashboard)"]
     end
 
     subgraph webapp["web/ (Next.js :3000)"]
         page["/store page<br/>server components"]
         proxy["/api/chat/* route handlers<br/>cookie → customer token"]
+        dash["/login · /dashboard pages<br/>/api/staff/* streams<br/>staff cookie → Bearer"]
     end
 
     subgraph backend["backend/ (support_agent)"]
@@ -51,12 +54,12 @@ flowchart LR
     openai(["OpenAI<br/>Responses API"])
 
     subgraph pg["Postgres 17 + pgvector (Docker)"]
-        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs, tool_calls,<br/>policies, approvals … (tenant-scoped)")]
+        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs, tool_calls,<br/>policies, approvals, trace_spans … (tenant-scoped)")]
         ckpt[("checkpoint tables (same DB)<br/>checkpoints, checkpoint_writes …<br/>thread = tenant + run")]
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
 
-    redis["Redis<br/>one stream per conversation<br/>tenant:{t}:conversation:{c}:events"]
+    redis["Redis<br/>one stream per conversation<br/>tenant:{t}:conversation:{c}:events<br/>+ one inbox stream per tenant"]
 
     cust -->|"GET /store (login cookie)"| page
     page -->|"GET /products · /orders?email=<br/>(service token)"| sapi
@@ -65,7 +68,7 @@ flowchart LR
     api -->|"message + queued run"| supportdb
     api -->|"job: run id + tenant id"| sqs
     sqs -->|"long poll"| worker
-    worker -->|"claim run + tenant's rules + customer ·<br/>save reply · flag the message ·<br/>one tool_calls row per decision"| supportdb
+    worker -->|"claim run + tenant's rules + customer ·<br/>save reply + trace spans + cost ·<br/>flag the message · one tool_calls row per decision"| supportdb
     worker --> agentgraph
     dev -->|question| cli --> agentgraph
     agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
@@ -77,13 +80,17 @@ flowchart LR
     gate -->|"owner of any named order ·<br/>facts for an action: shipments, payments"| client
     client -->|"GET /orders/{n}<br/>/shipments · /payments<br/>POST /cancel · /refunds (Idempotency-Key)"| sapi --> storedb
 
-    staff -->|"POST /auth/login<br/>GET /conversations (?flagged=true)<br/>GET /conversations/{id}/steps<br/>GET /approvals<br/>POST /approvals/{id}/decision"| api
+    staff -->|"/login · /dashboard (staff cookie)"| dash
+    dash -->|"POST /auth/login · GET /auth/me<br/>GET /conversations (?status, ?flagged)<br/>GET /conversations/{id}(/trace)<br/>Bearer staff token from the cookie"| api
+    staff -.->|"GET /approvals · POST /approvals/{id}/decision<br/>(curl today; approval queue 7.3)"| api
     api -->|"decision (who, when, why) ·<br/>run queued again when none pending"| supportdb
     api -->|"resume job: run id + tenant id"| sqs
     api -->|"list a run's checkpoints"| ckpt
-    worker -->|"XADD: run status, steps, flag, reply<br/>(best effort)"| redis
+    worker -->|"XADD: run status, steps, flag, reply<br/>+ inbox change (best effort)"| redis
+    api -->|"XADD inbox: new message, decision"| redis
     redis -->|"XREAD after Last-Event-ID"| api
-    api -->|"GET /conversations/{id}/events<br/>(SSE, ping every 15 s)"| staff
+    api -->|"GET /conversations/events (inbox) ·<br/>GET /conversations/{id}/events (SSE)"| dash
+    dash -->|"same streams (EventSource) →<br/>router.refresh()"| staff
     api -->|"customer SSE: run, progress, reply<br/>(no flags)"| proxy
     proxy -->|"same stream (EventSource)"| cust
 ```
@@ -278,23 +285,45 @@ sequenceDiagram
 
 Two departments can pause in the same run: each has its own interrupt and approval, and the run resumes only once both are decided. The same action asked again later in the run (a supervisor retry) reuses the decision instead of pausing again.
 
-## 7. A staff request to support-api
+## 7. The staff dashboard
+
+The browser never holds the staff token: the login Server Action puts support-api's JWT in an httpOnly cookie, and the dashboard's server sends it on as a Bearer token. Pages are rendered on the server; the two streams only say "something changed" and the page renders again.
 
 ```mermaid
 sequenceDiagram
-    participant U as Staff member
+    participant B as Staff browser
+    participant N as Next.js (web/)
     participant A as support-api :8002
     participant DB as support DB
+    participant R as Redis
 
-    U->>A: POST /auth/login (email, password)
+    B->>N: GET /dashboard
+    Note over N: proxy.ts: no staff_session cookie → 307 /login?next=/dashboard
+    B->>N: POST /login (Server Action: email, password)
+    N->>A: POST /auth/login
     A->>DB: find the user, check the Argon2id hash
-    A-->>U: JWT (HS256) holding user id, tenant id, role
-    U->>A: GET /conversations (Authorization: Bearer JWT)
-    Note over A: check the token → check the role's permission →<br/>open a session limited to the token's tenant
-    A->>DB: SELECT … (tenant filter added automatically)
-    DB-->>A: only this tenant's rows
-    A-->>U: list of conversations (another tenant's id → 404)
+    A-->>N: JWT (HS256: user, tenant, role) + expires_in
+    N-->>B: Set-Cookie staff_session (httpOnly, SameSite=Lax, max-age = token's life) · redirect
+    B->>N: GET /dashboard?tab=approval
+    N->>A: GET /conversations?status=needs_approval · Bearer
+    Note over A: check the token → the role's permission →<br/>a session limited to the token's tenant
+    A->>DB: conversations (+ which have a flagged message)
+    A-->>N: rows (another tenant's id → 404, expired token → 401 → /login?expired=1)
+    N-->>B: the inbox (frame first, the list streams in)
+    B->>N: EventSource /api/staff/inbox/events
+    N->>A: GET /conversations/events · Bearer · Last-Event-ID
+    A->>R: XREAD tenant:{t}:inbox:events (new connection: from the newest entry on)
+    R-->>A: conversation {id, change: message · run · reply · flag · decision, status}
+    A-->>N: SSE
+    N-->>B: SSE passed through
+    Note over B: router.refresh() (bursts merged) → the server renders the list again
+    B->>N: GET /dashboard/conversations/{id}
+    N->>A: GET /conversations/{id} and GET /conversations/{id}/trace (in parallel)
+    A->>DB: messages · runs with cost · trace_spans
+    N-->>B: chat beside the trace tree (waterfall bars, tokens, cost; tool rows show the policy decision)
 ```
+
+How a trace is saved: when the worker saves a run (or pauses it), `build_trace()` turns the `AgentResult` into a tree of spans (run → triage, departments → manager turns and workers → model calls → tool calls, merge, supervisor), prices each model call from `MODEL_PRICES`, and replaces the run's `trace_spans` in the same transaction as the reply. A run paused for approval shows only triage until it finishes.
 
 ## 8. The store page and chat widget
 
@@ -343,13 +372,15 @@ flowchart LR
     agents -->|"every tool call"| pol["policy engine<br/>tenant's rules"]
     pol -->|"allow (own orders only)"| store["store-api"]
     pol -->|"needs_approval: pause"| human["human approval<br/>api today · dashboard queue (7.3)"]
+    wk -->|"trace spans + cost"| pg
     human -->|"approve or edit → resume"| store
     wk -->|"reply, run status"| pg[("Postgres")]
     wk -->|checkpoints| pg
     wk -->|events| redis["Redis Streams"]
-    redis -->|"SSE (staff, curl today)"| api
+    redis -->|"conversation + inbox streams"| api
     api -->|"customer SSE (via the page)"| cust
-    api -.->|"SSE (dashboard 7.2)"| dash["Staff dashboard"]
+    api -->|"inbox + conversation SSE, trace (via the dashboard)"| dash["Staff dashboard"]
+    dash -.->|"approve, reply, take over (7.3)"| api
 ```
 
 ---
@@ -367,3 +398,4 @@ flowchart LR
 | 6.2 | `needs_approval` now pauses the run: `run_tool` asks a person through the `PausingApprover`, which opens an `approvals` row and calls `interrupt()`. The worker marks the run `waiting_approval`, the conversation `needs_approval`, posts a holding reply and deletes the job. `GET /approvals` and `POST /approvals/{id}/decision` record who decided what and why; the last decision queues the run again, and the worker resumes it with `Command(resume=…)`. §1 gains the approver, the approvals table and the staff decision path; §2 the pause outcome; new §6 shows pause → decision → resume; old §6–§7 renumbered §7–§8; §8's approval arrows are now built (the dashboard queue stays for 7.3). |
 | 6.3 | A message now needs a customer token signed by the shop's site (HS256, `aud=customer`, per-tenant secret); the customer comes from the token, and bad or missing tokens get 401 before anything is saved. The policy engine fetches the owner of any order a tool names and refuses (`not_your_order`) anything that isn't the customer's, reads included; the model sees it as `order_not_found`. Triage's `suspicious` field and a keyword backstop flag a message: the worker saves `flag_reason`, publishes a `flag` event, and every action in that run needs approval. Staff list flagged conversations with `?flagged=true`. §1 gains the token, the owner check, the flag and the filter; §2 the token check and the flag; §3 the flag; §5 the owner check; §8 the token. |
 | 7.1 | The customer now uses the store page in `web/` (Next.js). Its server reads products (new store-api `GET /products`) and the customer's orders with the store token, and its route handlers pass chat traffic on to support-api with a customer token minted per request, so the browser holds no token. New customer routes `GET /public/{slug}/conversations/{id}` and `/events`; the customer's stream drops flags and turns steps into sentences. §1 gains the web app and its arrows (the customer stream is now built); new §8 shows the page, the proxy and the filtered stream; old §8 renumbered §9, where the widget's arrows are now built (the dashboard stays for 7.2). |
+| 7.2 | Staff now use the dashboard in `web/`: a login Server Action keeps the staff JWT in an httpOnly cookie, `proxy.ts` sends anyone without it to `/login`, and the pages call support-api with it. The worker saves each run's trace to the new `trace_spans` table (layers, model calls with timing and tokens, tool calls with the policy decision) and prices it from `MODEL_PRICES` into `agent_runs.cost_micro_usd`. Every conversation event, a new customer message and a staff decision also go to a tenant inbox stream, served as `GET /conversations/events`. `GET /conversations` gains `status` filters and a `flagged` field; `GET /conversations/{id}/trace` is new. §1 gains the dashboard, the trace and the inbox stream; §7 is redrawn as the dashboard flow (it was the plain staff request); §9's dashboard arrows are now built (approvals and replies stay for 7.3). |

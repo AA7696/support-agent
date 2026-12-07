@@ -236,6 +236,30 @@ class ToolCall(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     agent_run: Mapped[AgentRun] = relationship(back_populates="tool_calls")
 
 
+class TraceSpan(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """One piece of an agent run's work, for the trace view (Step 7.2, D-042): the run
+    itself, a layer (a department, a worker), a model call or a tool call. Spans form a
+    tree through `parent_id`; the worker rewrites a run's spans whenever it saves the run,
+    from the whole result (a resumed run's included)."""
+
+    __tablename__ = "trace_spans"
+
+    agent_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("trace_spans.id"))
+    position: Mapped[int]  # order among its siblings
+    kind: Mapped[str] = mapped_column(String(10))  # "run", "layer", "model" or "tool"
+    name: Mapped[str] = mapped_column(String(120))  # e.g. "triage", "billing", "issue_refund"
+    agent: Mapped[str] = mapped_column(String(80), default="")  # e.g. "billing.refund_desk"
+    started_at: Mapped[datetime | None]  # None: not measured (fakes, failed calls)
+    seconds: Mapped[float] = mapped_column(default=0.0)
+    model: Mapped[str | None] = mapped_column(String(80))
+    input_tokens: Mapped[int] = mapped_column(default=0)
+    cached_tokens: Mapped[int] = mapped_column(default=0)
+    output_tokens: Mapped[int] = mapped_column(default=0)
+    cost_micro_usd: Mapped[int] = mapped_column(default=0)  # priced when saved (D-042)
+    details: Mapped[dict[str, Any]]  # JSONB: the form a model filled, a tool's arguments...
+
+
 class Approval(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     """An action that waited for a person (Step 6.2), and what they decided: the audit
     record of every human decision, and the queue the dashboard lists (Step 7.3).

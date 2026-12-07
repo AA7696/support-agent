@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 
 from support_agent.api.conversations import CanRead
-from support_agent.api.deps import TenantDb, get_queue, require
+from support_agent.api.deps import InboxPublisher, TenantDb, get_queue, require
 from support_agent.api.errors import Conflict, NotFound, ServiceUnavailable, Unprocessable
 from support_agent.approvals import edited_refund
 from support_agent.auth.permissions import Permission
@@ -36,6 +36,7 @@ from support_agent.db.models import (
     ConversationStatus,
     User,
 )
+from support_agent.events import InboxEvent
 from support_agent.policy import REFUND_TOOL
 from support_agent.queue import Job, JobQueue
 
@@ -127,6 +128,7 @@ async def decide(
     user: CanApprove,
     db: TenantDb,
     queue: Annotated[JobQueue, Depends(get_queue)],
+    inbox: InboxPublisher,
 ) -> Decided:
     approval = await db.scalar(select(Approval).where(Approval.id == approval_id))
     if approval is None:
@@ -161,6 +163,10 @@ async def decide(
             conversation.status = ConversationStatus.AI_HANDLING
     await db.commit()  # before the send: the worker must find the decision and the run
     await db.refresh(approval)
+    if inbox is not None:  # the inbox's "needs approval" list changes (Step 7.2)
+        await inbox.publish_inbox(
+            user.tenant_id, InboxEvent(conversation_id=conversation.id, change="decision")
+        )
 
     if resume:
         try:

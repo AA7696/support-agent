@@ -212,7 +212,13 @@ def build_routed_graph(
                 tools=[],
             )
             step = Step(
-                this_round, turn.text, [], turn.input_tokens, turn.output_tokens, agent="merge"
+                this_round,
+                turn.text,
+                [],
+                turn.input_tokens,
+                turn.output_tokens,
+                agent="merge",
+                call=turn.call,
             )
             answer, steps = turn.text.strip() or joined(results), [step]
         except Exception:
@@ -437,6 +443,9 @@ async def run_routed(
             waiting = [str(i.value["approval_id"]) for i in paused]
             result = AgentResult(HOLDING_REPLY, "waiting_approval", waiting_for=waiting)
             result.seconds, result.resumed = seconds, resumed
+            # What's known so far, for the trace view (Step 7.2): the paused departments'
+            # work is still inside their own state and joins the trace when the run ends.
+            result.triage, result.plan = final.get("triage"), final.get("plan")
             return result
     return finish(final, resumed=resumed, seconds=seconds)
 

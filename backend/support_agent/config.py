@@ -6,11 +6,20 @@ Nothing secret has a default here: secrets come only from the environment.
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # support_agent/config.py -> parents[2] is the repo root, where .env lives.
 REPO_ROOT_ENV = Path(__file__).resolve().parents[2] / ".env"
+
+
+class ModelPrice(BaseModel):
+    """US dollars per million tokens. Cached input is the part of the input OpenAI served
+    from its prompt cache, billed at a discount."""
+
+    input: float = Field(ge=0)
+    cached_input: float = Field(ge=0)
+    output: float = Field(ge=0)
 
 
 class Settings(BaseSettings):
@@ -54,6 +63,13 @@ class Settings(BaseSettings):
     # rejects goes to a person; 0 means no retries.
     supervisor_model: str = "gpt-5-mini"
     supervisor_max_retries: int = Field(default=2, ge=0)
+    # What each model costs, in US dollars per million tokens (Step 7.2, D-042), for the
+    # trace view's cost. Standard processing, from https://openai.com/api/pricing/,
+    # checked 2026-12-08. A model missing here is shown with no cost. As JSON in .env:
+    # MODEL_PRICES={"gpt-5-mini": {"input": 0.25, "cached_input": 0.025, "output": 2.0}}
+    model_prices: dict[str, ModelPrice] = {
+        "gpt-5-mini": ModelPrice(input=0.25, cached_input=0.025, output=2.00),
+    }
 
     # The job queue (D-008, Step 5.1): ElasticMQ locally, Amazon SQS on AWS. The api sends
     # one job per customer message; the worker receives, runs the agents and deletes it.

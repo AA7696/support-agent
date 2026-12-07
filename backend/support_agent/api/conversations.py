@@ -7,7 +7,7 @@ token's tenant, so another tenant's conversation simply doesn't exist for this r
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -25,9 +25,10 @@ from support_agent.db.models import (
     ConversationStatus,
     Message,
     MessageSender,
+    TraceSpan,
     User,
 )
-from support_agent.events import agent_label, stream_key_for
+from support_agent.events import agent_label, inbox_key_for, stream_key_for
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -65,6 +66,9 @@ class ConversationSummary(BaseModel):
     assigned_user_id: uuid.UUID | None
     last_message_at: datetime
     created_at: datetime
+    # Has a message flagged as suspicious (Step 6.3), for the inbox's badge (Step 7.2).
+    # Filled in by the list; False in a conversation's own detail, which shows each flag.
+    flagged: bool = False
 
 
 class AgentRunOut(BaseModel):
@@ -94,16 +98,62 @@ async def list_conversations(
     db: TenantDb,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     flagged: bool = False,
+    status: Annotated[list[ConversationStatus] | None, Query()] = None,
 ) -> list[ConversationSummary]:
     """Most recent first. `flagged=true`: only those with a message flagged as suspicious
-    (Step 6.3). (Proper paging comes with the inbox in Phase 7.)"""
+    (Step 6.3). `status` (repeat it for several): only those statuses (Step 7.2). The
+    inbox shows the latest 50; paging can come when a tenant needs it."""
     query = select(Conversation).options(selectinload(Conversation.customer))
+    if status:
+        query = query.where(Conversation.status.in_(status))
     if flagged:
         query = query.where(Conversation.messages.any(Message.flag_reason.is_not(None)))
-    rows = await db.scalars(
-        query.order_by(Conversation.last_message_at.desc(), Conversation.id).limit(limit)
+    rows = list(
+        await db.scalars(
+            query.order_by(Conversation.last_message_at.desc(), Conversation.id).limit(limit)
+        )
     )
-    return [ConversationSummary.model_validate(c) for c in rows]
+    flagged_ids = set(
+        await db.scalars(
+            select(Message.conversation_id)
+            .where(
+                Message.conversation_id.in_([c.id for c in rows]),
+                Message.flag_reason.is_not(None),
+            )
+            .distinct()
+        )
+    )
+    return [
+        ConversationSummary.model_validate(c).model_copy(update={"flagged": c.id in flagged_ids})
+        for c in rows
+    ]
+
+
+# Declared before /{conversation_id}, so "events" is never read as a conversation id.
+@router.get(
+    "/events",
+    response_class=EventSourceResponse,
+    responses={401: {"description": "Not logged in"}},
+)
+async def stream_inbox(
+    user: CanRead,
+    events: Events,
+    last_event_id: Annotated[
+        str | None,
+        Header(pattern=r"^\d+-\d+$", description="The last event id seen, on a reconnect"),
+    ] = None,
+) -> AsyncIterator[ServerSentEvent]:
+    """The inbox's live updates (Step 7.2): a `conversation` event (`conversation_id`,
+    `change`, `status`) whenever one of the tenant's conversations changes, for the inbox
+    to fetch its list again. A new connection gets only what happens from now on; a
+    reconnect with `Last-Event-ID` also gets what it missed."""
+    key = inbox_key_for(user.tenant_id)
+    yield ServerSentEvent(retry=RETRY_MS)
+    after = last_event_id or await events.last_id(key)
+    while True:
+        for entry_id, event in await events.read(key, after):
+            yield ServerSentEvent(id=entry_id, event=event.type, data=event)
+            after = entry_id
 
 
 @router.get(
@@ -232,3 +282,70 @@ async def stream_events(
         for entry_id, event in await events.read(key, after):
             yield ServerSentEvent(id=entry_id, event=event.type, data=event)
             after = entry_id
+
+
+# --- The trace (Step 7.2, D-042) -----------------------------------------------------------
+
+
+class SpanOut(BaseModel):
+    """One span of a run's trace: the run, a layer, a model call or a tool call. The
+    dashboard builds the tree from `parent_id` and `position`."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    parent_id: uuid.UUID | None
+    position: int
+    kind: str
+    name: str
+    agent: str
+    started_at: datetime | None
+    seconds: float
+    model: str | None
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    cost_micro_usd: int
+    details: dict[str, Any]
+
+
+class RunTrace(AgentRunOut):
+    """A run with its cost and its spans (empty for runs from before Step 7.2)."""
+
+    cost_micro_usd: int
+    resumes: int
+    spans: list[SpanOut]
+
+
+@router.get(
+    "/{conversation_id}/trace",
+    responses={401: {"description": "Not logged in"}, 404: {"description": "No such conversation"}},
+)
+async def get_trace(conversation_id: uuid.UUID, _: CanRead, db: TenantDb) -> list[RunTrace]:
+    """Every agent run of the conversation, oldest first, each with its spans."""
+    conversation = await db.scalar(
+        select(Conversation)
+        .where(Conversation.id == conversation_id)
+        .options(selectinload(Conversation.agent_runs))
+    )
+    if conversation is None:
+        raise NotFound("conversation_not_found", f"No conversation {conversation_id}")
+    run_ids = [run.id for run in conversation.agent_runs]
+    spans: dict[uuid.UUID, list[SpanOut]] = {run_id: [] for run_id in run_ids}
+    if run_ids:
+        rows = await db.scalars(
+            select(TraceSpan)
+            .where(TraceSpan.agent_run_id.in_(run_ids))
+            .order_by(TraceSpan.agent_run_id, TraceSpan.position)
+        )
+        for row in rows:
+            spans[row.agent_run_id].append(SpanOut.model_validate(row))
+    return [
+        RunTrace(
+            **AgentRunOut.model_validate(run).model_dump(),
+            cost_micro_usd=run.cost_micro_usd,
+            resumes=run.resumes,
+            spans=spans[run.id],
+        )
+        for run in conversation.agent_runs
+    ]

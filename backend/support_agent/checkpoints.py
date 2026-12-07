@@ -33,6 +33,7 @@ from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import make_url
 
+from support_agent.agents.calls import CallInfo
 from support_agent.agents.departments import Report
 from support_agent.agents.hand_loop import (
     AgentResult,
@@ -59,6 +60,8 @@ CHECKPOINT_TABLES = frozenset(
 # Every class that can appear in a graph's state: the triage graph's, each department's
 # and each worker agent's. A new class in the state must be added here.
 STATE_TYPES: tuple[type, ...] = (
+    # calls.py (Step 7.2)
+    CallInfo,
     # triage.py
     TriageTurn,
     Triage,

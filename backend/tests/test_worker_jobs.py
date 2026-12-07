@@ -316,7 +316,7 @@ async def test_an_answered_run_publishes_its_progress_then_the_reply(setup: Setu
     ]
     a = setup.tenants.a
     assert {(t, c) for t, c, _ in events.published} == {(a.tenant.id, a.conversation.id)}
-    assert {e.run_id for _, _, e in events.published} == {setup.job.agent_run_id}
+    assert {getattr(e, "run_id", None) for _, _, e in events.published} == {setup.job.agent_run_id}
     reply = events.published[-2][2]
     [saved] = await setup.replies()
     assert isinstance(reply, ReplyEvent)

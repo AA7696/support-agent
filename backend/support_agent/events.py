@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field, TypeAdapter
 from redis.asyncio import Redis
@@ -95,8 +95,24 @@ class FlagEvent(BaseModel):
     at: datetime = Field(default_factory=now)
 
 
-Event = Annotated[RunEvent | StepEvent | ReplyEvent | FlagEvent, Field(discriminator="type")]
-event_adapter: TypeAdapter[RunEvent | StepEvent | ReplyEvent | FlagEvent] = TypeAdapter(Event)
+class InboxEvent(BaseModel):
+    """Something changed in a conversation (Step 7.2), on the tenant's inbox stream: the
+    staff inbox fetches the list again. `change` says what: a customer `message`, a `run`
+    status (`status` set), a `reply`, a `flag` or a staff `decision` on an approval."""
+
+    type: Literal["conversation"] = "conversation"
+    conversation_id: uuid.UUID
+    change: Literal["message", "run", "reply", "flag", "decision"]
+    status: str | None = None
+    at: datetime = Field(default_factory=now)
+
+
+Event = Annotated[
+    RunEvent | StepEvent | ReplyEvent | FlagEvent | InboxEvent, Field(discriminator="type")
+]
+event_adapter: TypeAdapter[RunEvent | StepEvent | ReplyEvent | FlagEvent | InboxEvent] = (
+    TypeAdapter(Event)
+)
 
 # What the graph calls after each node finishes: (agent label, node name).
 StepCallback = Callable[[str, str], Awaitable[None]]
@@ -116,6 +132,21 @@ def agent_label(namespace: str | tuple[str, ...]) -> str:
 def stream_key_for(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> str:
     """The conversation's event stream, named with its tenant."""
     return f"tenant:{tenant_id}:conversation:{conversation_id}:events"
+
+
+def inbox_key_for(tenant_id: uuid.UUID) -> str:
+    """The tenant's inbox stream (Step 7.2): one small event per change to any of its
+    conversations."""
+    return f"tenant:{tenant_id}:inbox:events"
+
+
+def inbox_event_for(conversation_id: uuid.UUID, event: Event) -> InboxEvent | None:
+    """What a conversation event means for the inbox; steps change nothing it shows."""
+    if isinstance(event, RunEvent):
+        return InboxEvent(conversation_id=conversation_id, change="run", status=event.status)
+    if isinstance(event, ReplyEvent | FlagEvent):
+        return InboxEvent(conversation_id=conversation_id, change=event.type)
+    return None
 
 
 class EventPublisher(Protocol):
@@ -167,19 +198,31 @@ class RedisEvents:
 
     async def publish(self, tenant_id: uuid.UUID, conversation_id: uuid.UUID, event: Event) -> None:
         """Append the event to the conversation's stream, trimmed and with its expiry
-        renewed. Never raises: live updates are a convenience, the database is the truth."""
+        renewed, and what it means for the inbox to the tenant's inbox stream (Step 7.2).
+        Never raises: live updates are a convenience, the database is the truth."""
+        writes = [(stream_key_for(tenant_id, conversation_id), event)]
+        if (change := inbox_event_for(conversation_id, event)) is not None:
+            writes.append((inbox_key_for(tenant_id), change))
+        await self._append(writes)
+
+    async def publish_inbox(self, tenant_id: uuid.UUID, event: InboxEvent) -> None:
+        """Only the inbox stream: for changes made by the api (a customer's message, a
+        staff decision), which have no conversation event of their own."""
+        await self._append([(inbox_key_for(tenant_id), event)])
+
+    async def _append(self, writes: list[tuple[str, Event]]) -> None:
         if time.monotonic() < self.paused_until:
             return
-        key = stream_key_for(tenant_id, conversation_id)
         try:
             async with self.redis.pipeline(transaction=False) as pipe:
-                pipe.xadd(
-                    key,
-                    {"type": event.type, "data": event.model_dump_json()},
-                    maxlen=self.max_length,
-                    approximate=True,
-                )
-                pipe.expire(key, self.ttl_seconds)
+                for key, event in writes:
+                    pipe.xadd(
+                        key,
+                        {"type": event.type, "data": event.model_dump_json()},
+                        maxlen=self.max_length,
+                        approximate=True,
+                    )
+                    pipe.expire(key, self.ttl_seconds)
                 await pipe.execute()
         except (RedisError, OSError) as exc:
             self.paused_until = time.monotonic() + PAUSE_AFTER_FAILURE
@@ -188,6 +231,13 @@ class RedisEvents:
                 exc,
                 PAUSE_AFTER_FAILURE,
             )
+
+    async def last_id(self, key: str) -> str:
+        """The newest entry's id ("0" for an empty stream): where a reader that wants only
+        new events starts. Unlike XREAD's "$", nothing slips by between two reads."""
+        # With decode_responses: [(entry id, {field: value})], or [] for an empty stream.
+        newest: list[tuple[str, Any]] = await self.redis.xrevrange(key, count=1)  # type: ignore[assignment]
+        return newest[0][0] if newest else "0"
 
     async def read(
         self, key: str, after: str, *, block_ms: int = READ_BLOCK_MS, count: int = 100

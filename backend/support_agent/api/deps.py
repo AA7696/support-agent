@@ -55,6 +55,15 @@ def get_events(request: Request) -> RedisEvents:
 Events = Annotated[RedisEvents, Depends(get_events)]
 
 
+def get_inbox_publisher(request: Request) -> RedisEvents | None:
+    """The same streams, for routes that only announce a change to the inbox (Step 7.2).
+    None when the app runs without its lifespan (tests): announcing is best effort."""
+    return getattr(request.app.state, "events", None)
+
+
+InboxPublisher = Annotated[RedisEvents | None, Depends(get_inbox_publisher)]
+
+
 def get_queue() -> JobQueue:
     """The agent-runs queue (Step 5.1). Tests swap in a fake."""
     return default_queue()

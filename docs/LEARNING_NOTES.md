@@ -982,3 +982,35 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 8. After a reload, the stream replays old events. Why doesn't the customer see old replies twice or get stuck on "working"?
 9. Why does the route handler pass `request.signal` to its `fetch` to support-api?
 10. Why is the reducer kept outside React? What would a test for it look like?
+
+## Step 7.2: Inbox and conversation trace view
+
+**What was built:** a staff dashboard in the same Next.js app. Staff log in, see a live inbox they can filter by status (Open, Needs approval, With a person, Flagged, Resolved), and open a conversation to see the chat beside a trace of every run: each layer, model call and tool call, with its time, tokens and cost.
+
+**Traces and spans.** A *trace* is the record of one run; a *span* is one piece of it, with a name, a start, a length and a parent. Drawn as a tree with bars on a shared time line (a waterfall), it answers questions that logs can't easily: what ran in parallel, which call was slow, where the money went, and which model call asked for the tool the policy refused. Tracing tools like Langfuse, LangSmith and OpenTelemetry are all built on this idea. Here the spans live in our own `trace_spans` table, so customer data never leaves the system.
+
+**Store data in the shape the screen needs.** The trace view could have been rebuilt from checkpoints and `tool_calls` on every view, but those lack per-call tokens and timing, and that would tie the screen to LangGraph's internals. Instead the worker writes the tree once, when it saves the run, in the same transaction as the reply. One query then gives the screen everything. Writing data once in a read-friendly shape is a common dashboard trade-off: a little more work on write, much less on every read.
+
+**Measuring calls.** Each model wrapper now notes when its request went out and how long it took, and `run_tool` times each tool call. Equality comparisons ignore these fields, because two identical turns at different times are still the same turn; the tests showed that at once. A dataclass field can say `compare=False` for exactly this.
+
+**Pricing.** OpenAI prices per million tokens. The handy consequence: a price per million tokens is the same number of *micro-dollars per token*, so cost in micro-dollars is just tokens × price, kept as an integer like paise. Cached input (the part of a prompt OpenAI served from its cache) is billed at a tenth of the price for gpt-5-mini. The cost is stored when the trace is saved, so a later price change doesn't rewrite history.
+
+**Live lists: push, then refetch.** Every change to a conversation also goes to one stream per tenant as a tiny event ("conversation X: run answered"). The inbox doesn't use the event's contents; it asks Next.js to render the page again (`router.refresh()`), so what you see always comes from the API. Bursts are merged, because one run sends several events within a second. A new connection starts at the newest entry: Redis's `$` would also mean "only new ones", but every later read would then need the real last id, or events could slip between reads.
+
+**Protected routes in two layers.** `proxy.ts` (Next.js 16's new name for middleware) runs before every dashboard request and only checks that the staff cookie exists; that's fast and keeps logged-out people away. The real check is support-api's, on every data call: an expired or forged token gets a 401, and the page sends you to `/login?expired=1`. Never let the quick check be the only one: anyone can make a cookie with the right name.
+
+**The staff token in a cookie (settling O-8).** The login is a Server Action: it calls support-api, and puts the token in an httpOnly cookie that lasts as long as the token. Page scripts can't read it, so an XSS bug can't steal it, and the browser sends it with every request, `EventSource` included. That's the same pattern the store page used in 7.1. Cookies bring CSRF (cross-site request forgery) into play; `SameSite=Lax` and the origin check Server Actions do cover the parts that change anything.
+
+**`<details>` for a tree.** The trace tree is server-rendered HTML; each row is a `<details>` element that opens and closes without any JavaScript. Interactivity that the platform already gives you doesn't need a client component.
+
+### Test yourself
+1. What is a span, and what does a waterfall view show that a flat list of log lines doesn't?
+2. Why does the worker write the trace when it saves the run, instead of the dashboard building it from checkpoints and `tool_calls`?
+3. Why is the trace written in the same transaction as the reply? What went wrong when it was written just before the `try`?
+4. Why are `call`, `started_at` and `seconds` marked `compare=False`?
+5. 1,000 input tokens (400 cached) and 100 output tokens on gpt-5-mini: what does the call cost, in micro-dollars? Why does the price per million tokens make this easy?
+6. Why is cost stored at save time rather than computed in the UI?
+7. The inbox event says only "conversation X changed". Why not send the whole updated row?
+8. Why does a new inbox connection start from the stream's newest id rather than Redis's `$`?
+9. `proxy.ts` lets a request through when the cookie exists. Why is that safe, and what stops a forged cookie?
+10. How does the staff token reach support-api when the inbox's `EventSource` connects, and why can't page scripts read it?

@@ -1,12 +1,12 @@
 # web
 
-The Next.js frontend (Next.js 16, App Router, Cache Components, Tailwind 4). For now: the
-mock store page with the customer chat widget (Step 7.1). The staff dashboard comes in 7.2.
+The Next.js frontend (Next.js 16, App Router, Cache Components, Tailwind 4). The mock store
+page with the customer chat widget (Step 7.1) and the staff dashboard (Step 7.2).
 
 ```bash
 cp .env.example .env.local   # fill in STORE_API_TOKEN and CUSTOMER_TOKEN_SECRET from the repo's .env
 npm install
-npm run dev                  # http://localhost:3000/store
+npm run dev                  # http://localhost:3000/store and http://localhost:3000/dashboard
 npm run lint && npx tsc --noEmit
 npm run build                # production build (checks the Cache Components rules too)
 ```
@@ -27,6 +27,14 @@ and replies.
 | `lib/customer-token.ts` | Signs a short customer token for support-api (D-040), per request |
 | `lib/store.ts` | Products and orders from store-api, with the shop's service token |
 | `lib/config.ts` | Settings; `server-only`, so a client component can't import secrets |
+| `app/login/` | Staff login: a Server Action keeps support-api's token in an httpOnly cookie |
+| `proxy.ts` | Sends visitors without the staff cookie from `/dashboard/*` to `/login` |
+| `app/dashboard/page.tsx` | The inbox: tabs by status and flags, refreshed live |
+| `app/dashboard/conversations/[id]/` | The chat beside each run's trace |
+| `components/trace-view.tsx` | The trace as a tree of `<details>` rows with waterfall bars |
+| `components/live-refresh.tsx` | Listens to a stream and re-renders the page on change |
+| `app/api/staff/...` | The staff streams, passed through with the token from the cookie |
+| `lib/staff.ts`, `lib/sse.ts` | Calls to support-api as staff; the SSE pass-through |
 
 The browser only ever talks to this site. The server side holds the store token, the
 customer-token secret and the session secret, and adds a fresh customer token to each
@@ -39,3 +47,16 @@ payments…") and `reply`; flags and agent names stay on the staff side.
 
 The current conversation's id is kept in `localStorage` (`support-chat:<email>`), so a
 reload shows the history and carries on; a resolved conversation starts a new one.
+
+## The dashboard
+
+Log in at `/login` with a staff account (`uv run support-create-user` in `backend/`). The
+token support-api returns stays in an httpOnly cookie for its 60 minutes; when it expires,
+the next page load sends you back to `/login`. `proxy.ts` only checks that the cookie
+exists; support-api checks the token on every request.
+
+The inbox and the conversation page are rendered on the server. Each listens to its own
+stream (the tenant's inbox, or the conversation's) and re-renders when an event arrives,
+so the data shown always comes from the api. The trace shows, per run: triage, each
+department and worker, every model call (time, tokens, cost) and every tool call with
+the policy's decision; click a row for its details.

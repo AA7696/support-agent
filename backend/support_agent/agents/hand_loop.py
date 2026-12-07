@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from langgraph.errors import GraphBubbleUp
 from openai import AsyncOpenAI
 
+from support_agent.agents.calls import NOT_MEASURED, CallInfo, CallTimer
 from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.store_tools import order_not_found
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
@@ -95,6 +96,9 @@ class ModelTurn:
     history_items: list[Any]
     input_tokens: int = 0
     output_tokens: int = 0
+    call: CallInfo = field(
+        default=NOT_MEASURED, compare=False
+    )  # when, how long, which model (Step 7.2)
 
 
 class Model(Protocol):
@@ -113,6 +117,7 @@ class OpenAIModel:
     async def respond(
         self, *, instructions: str, history: list[Any], tools: list[dict[str, Any]]
     ) -> ModelTurn:
+        timer = CallTimer()
         response = await self.client.responses.create(
             model=self.model,
             instructions=instructions,
@@ -137,6 +142,7 @@ class OpenAIModel:
             ],
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
+            call=timer.info(self.model, usage),
         )
 
 
@@ -157,6 +163,9 @@ class ToolRun:
     # What a person decided, for a call that waited for one (Step 6.2): "approve",
     # "edit" or "reject"; empty otherwise.
     approval: str = ""
+    # When the call ran and how long it took (Step 7.2), for the trace view.
+    started_at: float = field(default=0.0, compare=False)
+    seconds: float = field(default=0.0, compare=False)
 
 
 @dataclass
@@ -167,6 +176,9 @@ class Step:
     input_tokens: int
     output_tokens: int
     agent: str = ""  # who made the call, e.g. "billing.refunds" (Step 4.2); "" for one agent
+    call: CallInfo = field(
+        default=NOT_MEASURED, compare=False
+    )  # the model call's timing and model (Step 7.2)
 
 
 # "escalated": triage sent the message straight to a person (Step 4.1).
@@ -268,6 +280,15 @@ async def run_tool(
     (Step 6.2). LangGraph then runs this function again from the top on resume, so all of
     it up to that call must be safe to repeat: it only reads, and the approval it opens is
     found again rather than added twice."""
+    timer = CallTimer()
+    run = await _run_tool(tools, request, agent=agent, policy=policy)
+    run.started_at, run.seconds = timer.started_at, timer.seconds()
+    return run
+
+
+async def _run_tool(
+    tools: dict[str, Tool], request: ToolRequest, *, agent: str, policy: Policy
+) -> ToolRun:
     tool = tools.get(request.name)
     if tool is None:
         result: dict[str, Any] = {
@@ -421,7 +442,9 @@ async def run_agent(
 
         # Stop condition: no tool requests means the model has given its answer.
         if not turn.tool_requests:
-            steps.append(Step(number, turn.text, [], turn.input_tokens, turn.output_tokens))
+            steps.append(
+                Step(number, turn.text, [], turn.input_tokens, turn.output_tokens, call=turn.call)
+            )
             if not turn.text.strip():
                 return AgentResult(HANDOVER_REPLY, "empty_reply", steps)
             return AgentResult(turn.text, "answered", steps)
@@ -439,7 +462,9 @@ async def run_agent(
                     "output": tool_run.output,
                 }
             )
-        steps.append(Step(number, turn.text, runs, turn.input_tokens, turn.output_tokens))
+        steps.append(
+            Step(number, turn.text, runs, turn.input_tokens, turn.output_tokens, call=turn.call)
+        )
 
     # Out of steps while the model still wanted tools: stop rather than loop (and spend)
     # forever, and hand over to a person.

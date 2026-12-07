@@ -65,7 +65,7 @@ def test_upgrade_head_creates_every_table(db: EmptyDatabase) -> None:
     assert db.tables() == set()
     command.upgrade(db.cfg, "head")
     assert db.tables() == ALL_TABLES
-    assert len(MODEL_TABLES) == 9  # approvals: Step 6.2
+    assert len(MODEL_TABLES) == 10  # approvals: Step 6.2; trace_spans: Step 7.2
 
 
 def test_pgvector_is_enabled_by_a_migration(db: EmptyDatabase) -> None:

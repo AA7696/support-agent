@@ -25,7 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from support_agent.agents.store_client import SecretNotFound, resolve_secret
-from support_agent.api.deps import get_queue, get_session_factory
+from support_agent.api.deps import InboxPublisher, get_queue, get_session_factory
 from support_agent.api.errors import NotAuthenticated, NotFound, ServiceUnavailable
 from support_agent.auth.customer_tokens import CustomerClaims, decode_customer_token
 from support_agent.auth.tokens import InvalidToken
@@ -40,6 +40,7 @@ from support_agent.db.models import (
     Tenant,
 )
 from support_agent.db.session import all_tenants_session, tenant_session
+from support_agent.events import InboxEvent
 from support_agent.queue import Job, JobQueue
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,7 @@ async def post_message(
     factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
     queue: Annotated[JobQueue, Depends(get_queue)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(customer_bearer)],
+    inbox: InboxPublisher,
 ) -> MessageAccepted:
     """Save the message and queue an agent run for it. The reply arrives later."""
     tenant = await find_tenant(factory, tenant_slug)
@@ -170,6 +172,10 @@ async def post_message(
             message_id=message.id,
             agent_run_id=run.id if run else None,
         )
+        if inbox is not None:  # staff see the new message at once (Step 7.2)
+            await inbox.publish_inbox(
+                tenant.id, InboxEvent(conversation_id=conversation.id, change="message")
+            )
         if run is None:
             return accepted
         try:

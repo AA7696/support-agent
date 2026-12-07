@@ -34,7 +34,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/policy.py` | The policy engine (Step 6.1): `PolicyRules` (each tenant's rules, stored in `policies`), the pure `check()` deciding allow / deny / needs_approval, and `StorePolicy`, which fetches the facts for an action from the store, fails closed and records each decision in `tool_calls`. `hand_loop.run_tool()` asks it before every tool call |
 | `support_agent/approvals.py` | Human approval (Step 6.2): what a paused action asks (`ApprovalRequest`) and what a person decided (`ApprovalDecision`); `PausingApprover` opens the approval and pauses the run with LangGraph's `interrupt()` until someone decides |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
-| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, `/public/{slug}/messages` and `/public/{slug}/conversations` (the customer's view), `/approvals`, the auth dependencies, the error shape |
+| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, `/public/{slug}/messages` and `/public/{slug}/conversations` (the customer's view), `/approvals`, the inbox stream and traces, the auth dependencies, the error shape |
 | `support_agent/worker/` | The worker process (Step 5.1): `main.py` checks what it needs and polls the queue, `jobs.py` handles one job safely even when it arrives twice, `runner.py` runs the triage graph against the tenant's store |
 | `support_agent/queue.py` | The job queue (boto3 over SQS, ElasticMQ locally): a job holds only the run's id and its tenant |
 | `alembic.ini`, `migrations/` | Alembic: the only way the schema is created or changed |
@@ -243,6 +243,21 @@ customer token as posting:
   stream ids, so `Last-Event-ID` works as on the staff stream.
 - Someone else's conversation, or the same email's at another shop: 404
   `conversation_not_found`. No or bad token: 401, as for posting.
+
+## Inbox and trace (Step 7.2)
+
+- `GET /conversations?status=needs_approval&status=human_handling` filters by status (repeat
+  it for several), beside `flagged=true`; each row says whether it is `flagged`.
+- `GET /conversations/events` (SSE, any staff role): a `conversation` event (`conversation_id`,
+  `change`: message, run, reply, flag or decision; `status` for a run) whenever one of the
+  tenant's conversations changes. The dashboard's inbox refreshes on each.
+- `GET /conversations/{id}/trace`: every run with its cost and its spans (run, layers,
+  model calls, tool calls), each with start, seconds, model, tokens, cost and details.
+  The dashboard builds the tree from `parent_id` and `position`.
+- The worker writes the spans when it saves (or pauses) a run (`support_agent/trace.py`),
+  and the run's `cost_micro_usd`. Prices come from `MODEL_PRICES` (US dollars per million
+  input, cached-input and output tokens; gpt-5-mini by default); a model missing there is
+  shown with no cost. Runs from before Step 7.2 have no spans.
 
 ## Windows note
 

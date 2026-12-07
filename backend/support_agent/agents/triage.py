@@ -30,6 +30,8 @@ from typing import Literal, Protocol
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from support_agent.agents.calls import NOT_MEASURED, CallInfo, CallTimer
+
 Category = Literal["orders", "billing", "other"]
 Department = Literal["orders", "billing"]
 Route = Literal["orders", "billing", "escalation"]
@@ -139,6 +141,9 @@ class TriageTurn:
     input_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    call: CallInfo = field(
+        default=NOT_MEASURED, compare=False
+    )  # when, how long, which model (Step 7.2)
 
 
 class TriageModel(Protocol):
@@ -153,6 +158,7 @@ class OpenAITriageModel:
         self.model = model
 
     async def classify(self, message: str) -> TriageTurn:
+        timer = CallTimer()
         response = await self.client.responses.parse(
             model=self.model,
             instructions=TRIAGE_INSTRUCTIONS,
@@ -167,6 +173,7 @@ class OpenAITriageModel:
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
             error=None if triage else "refused",
+            call=timer.info(self.model, usage),
         )
 
 

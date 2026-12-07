@@ -79,7 +79,14 @@ def build_graph(
             "last_turn": turn,
         }
         if not turn.tool_requests:
-            step = Step(update["model_calls"], turn.text, [], turn.input_tokens, turn.output_tokens)
+            step = Step(
+                update["model_calls"],
+                turn.text,
+                [],
+                turn.input_tokens,
+                turn.output_tokens,
+                call=turn.call,
+            )
             empty = not turn.text.strip()
             update |= {
                 "steps": [step],
@@ -101,7 +108,14 @@ def build_graph(
             {"type": "function_call_output", "call_id": request.call_id, "output": run.output}
             for request, run in zip(turn.tool_requests, runs, strict=True)
         ]
-        step = Step(state["model_calls"], turn.text, runs, turn.input_tokens, turn.output_tokens)
+        step = Step(
+            state["model_calls"],
+            turn.text,
+            runs,
+            turn.input_tokens,
+            turn.output_tokens,
+            call=turn.call,
+        )
         update: dict[str, Any] = {"messages": outputs, "steps": [step]}
         if state["model_calls"] >= max_steps:
             update |= {"answer": HANDOVER_REPLY, "stop_reason": "step_limit"}

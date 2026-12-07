@@ -47,12 +47,13 @@ the save each use their own short session.
 
 import logging
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -64,6 +65,7 @@ from support_agent.approvals import (
     OpenedApproval,
 )
 from support_agent.checkpoints import thread_id_for
+from support_agent.config import ModelPrice, settings
 from support_agent.db.models import (
     AgentRun,
     AgentRunStatus,
@@ -78,6 +80,7 @@ from support_agent.db.models import (
     TenantPolicy,
     ToolCall,
     ToolCallStatus,
+    TraceSpan,
 )
 from support_agent.db.session import tenant_session
 from support_agent.events import (
@@ -92,6 +95,7 @@ from support_agent.events import (
 )
 from support_agent.policy import NO_RULES, PolicyRules, Recorder, RunFlag, ToolCallRecord
 from support_agent.queue import JobQueue, Received
+from support_agent.trace import build_trace
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +174,8 @@ class JobHandler:
     # so a redelivered job (which appears only after the whole timeout) always finds it so.
     stale_after: timedelta
     events: EventPublisher = field(default_factory=NoEvents)
+    # Prices for the trace's cost (Step 7.2, D-042).
+    prices: Mapping[str, ModelPrice] = field(default_factory=lambda: settings.model_prices)
 
     async def handle(self, received: Received) -> Outcome:
         job = received.job
@@ -231,7 +237,7 @@ class JobHandler:
             )
             return "failed" if last else "will_retry"
         if result.stop_reason == "waiting_approval":
-            message_id = await self.pause(job.tenant_id, job.agent_run_id)
+            message_id = await self.pause(job.tenant_id, job.agent_run_id, result)
             if message_id is not None:
                 await publish(
                     ReplyEvent(run_id=run_id, message_id=message_id, content=HOLDING_REPLY)
@@ -356,7 +362,9 @@ class JobHandler:
         except Exception:
             logger.exception("Couldn't flag message %s", message_id)
 
-    async def pause(self, tenant_id: uuid.UUID, run_id: uuid.UUID) -> uuid.UUID | None:
+    async def pause(
+        self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult | None = None
+    ) -> uuid.UUID | None:
         """The run waits for people: its status, the conversation's, and a holding reply
         for the customer, all or nothing. Returns the reply's id, or None if the run had
         already left "running" (another worker got there first)."""
@@ -374,6 +382,8 @@ class JobHandler:
                 conversation_id=conversation.id, sender=MessageSender.AI, content=HOLDING_REPLY
             )
             session.add(holding)
+            if result is not None:
+                await self.write_trace(session, run, result)
             await session.commit()
             return holding.id
 
@@ -402,6 +412,9 @@ class JobHandler:
             if result.stop_reason != "answered":  # the agents handed over: a person takes it
                 conversation.status = ConversationStatus.HUMAN_HANDLING
             try:
+                # In the try: replacing the spans flushes the reply first, which is where
+                # a second worker's duplicate reply fails.
+                await self.write_trace(session, run, result)
                 await session.commit()
             except IntegrityError:
                 # The unique reply per run: another worker finished this run first.
@@ -409,6 +422,40 @@ class JobHandler:
                 logger.warning("Run %s already has a reply; this one is dropped", run_id)
                 return "already_done", None
         return "answered", reply.id
+
+    async def write_trace(self, session: AsyncSession, run: AgentRun, result: AgentResult) -> None:
+        """Replace the run's spans with the trace of this result, and price the run (Step
+        7.2). In the caller's transaction: the trace is saved with the reply, or not at all.
+        A resumed run's result holds everything from before the pause too, so the trace is
+        always rebuilt whole."""
+        root = build_trace(result, self.prices)
+        await session.execute(delete(TraceSpan).where(TraceSpan.agent_run_id == run.id))
+        ids: dict[int, uuid.UUID] = {}
+        for span, parent, position in root.walk():  # parents first: their ids exist
+            row_id = uuid.uuid4()
+            ids[id(span)] = row_id
+            session.add(
+                TraceSpan(
+                    id=row_id,
+                    agent_run_id=run.id,
+                    parent_id=ids[id(parent)] if parent is not None else None,
+                    position=position,
+                    kind=span.kind,
+                    name=span.name[:120],
+                    agent=span.agent[:80],
+                    started_at=datetime.fromtimestamp(span.started_at, UTC)
+                    if span.started_at
+                    else None,
+                    seconds=span.seconds,
+                    model=span.model,
+                    input_tokens=span.input_tokens,
+                    cached_tokens=span.cached_tokens,
+                    output_tokens=span.output_tokens,
+                    cost_micro_usd=span.cost_micro_usd,
+                    details=span.details,
+                )
+            )
+        run.cost_micro_usd = root.cost_micro_usd
 
     async def record_failure(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, exc: Exception, *, last: bool
