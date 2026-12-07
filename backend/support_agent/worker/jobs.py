@@ -1,0 +1,190 @@
+"""Handling one job from the queue (Step 5.1), safely even when SQS delivers it twice.
+
+    receive ─▶ claim the run ─▶ run the agents ─▶ save the reply ─▶ delete the job
+                   │ already finished: delete the job, do nothing else
+                   │ another worker is on it right now: leave the job, it comes back later
+                   └ the agents raise: no delete, so SQS delivers it again; on the queue's
+                     last receive the run is marked failed and the job moves to the DLQ
+
+Why each step is safe to repeat:
+- **Claim** is a compare-and-set: `UPDATE ... SET status='running' WHERE status='queued'`.
+  Two workers can't both win it. A run still "running" after half the visibility timeout
+  is taken as abandoned (its worker died, so SQS delivered the job again) and can be
+  claimed once more.
+- **Save** writes the reply, the run's result and the conversation's status in one
+  transaction, and `messages.agent_run_id` is unique: if two workers ever finish the
+  same run, the second commit fails and nothing is doubled.
+- **Delete** comes last. A crash before it only means the job comes back, finds the run
+  finished, and is deleted then.
+
+No database transaction stays open while the agents run (about a minute): the claim and
+the save each use their own short session.
+"""
+
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Literal, Protocol
+
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from support_agent.agents.hand_loop import AgentResult
+from support_agent.db.models import (
+    AgentRun,
+    AgentRunStatus,
+    Conversation,
+    ConversationStatus,
+    Message,
+    MessageSender,
+    Tenant,
+)
+from support_agent.db.session import tenant_session
+from support_agent.queue import JobQueue, Received
+
+logger = logging.getLogger(__name__)
+
+# What happened to a job, for the log and the tests.
+Outcome = Literal[
+    "answered",  # the reply is saved and the job deleted
+    "already_done",  # the run had finished (or doesn't exist): job deleted, nothing run
+    "busy",  # another worker is running it right now: job left for later
+    "will_retry",  # the agents failed: job left, SQS delivers it again
+    "failed",  # failed on the queue's last receive: run marked failed, job goes to the DLQ
+    "malformed",  # not a job at all: left to reach the DLQ, where a person can look
+]
+
+MAX_ERROR_LENGTH = 2000
+
+
+class AgentRunner(Protocol):
+    """Answers one customer message for a tenant. The real one runs the triage graph
+    against the tenant's store (worker/runner.py); tests pass a fake."""
+
+    async def __call__(self, question: str, tenant: Tenant) -> AgentResult: ...
+
+
+@dataclass(frozen=True)
+class Claimed:
+    question: str
+    tenant: Tenant
+    conversation_id: uuid.UUID
+
+
+@dataclass
+class JobHandler:
+    queue: JobQueue
+    sessions: async_sessionmaker[AsyncSession]
+    run_agents: AgentRunner
+    max_receives: int
+    # A "running" run older than this is taken as abandoned: half the visibility timeout,
+    # so a redelivered job (which appears only after the whole timeout) always finds it so.
+    stale_after: timedelta
+
+    async def handle(self, received: Received) -> Outcome:
+        job = received.job
+        if job is None:
+            logger.error("Message %s is not a job: %.200r", received.message_id, received.body)
+            return "malformed"
+        claim = await self.claim(job.tenant_id, job.agent_run_id)
+        if claim in ("already_done", "busy"):
+            if claim == "already_done":
+                await self.queue.delete(received.receipt_handle)
+            logger.info("Run %s: %s", job.agent_run_id, claim)
+            return claim
+        assert isinstance(claim, Claimed)
+        try:
+            result = await self.run_agents(claim.question, claim.tenant)
+        except Exception as exc:
+            last = received.receive_count >= self.max_receives
+            await self.record_failure(job.tenant_id, job.agent_run_id, exc, last=last)
+            logger.exception(
+                "Run %s failed (receive %d of %d)",
+                job.agent_run_id,
+                received.receive_count,
+                self.max_receives,
+            )
+            return "failed" if last else "will_retry"
+        saved = await self.save(job.tenant_id, job.agent_run_id, result)
+        await self.queue.delete(received.receipt_handle)
+        logger.info("Run %s: %s (%s)", job.agent_run_id, saved, result.stop_reason)
+        return saved
+
+    async def claim(
+        self, tenant_id: uuid.UUID, run_id: uuid.UUID
+    ) -> Claimed | Literal["already_done", "busy"]:
+        """Take the run for this worker, atomically. A session for the job's tenant: a job
+        naming another tenant's run simply finds nothing."""
+        async with tenant_session(tenant_id, factory=self.sessions) as session:
+            stale = func.now() - self.stale_after
+            claimed = await session.scalar(
+                update(AgentRun)
+                .where(
+                    AgentRun.id == run_id,
+                    or_(
+                        AgentRun.status == AgentRunStatus.QUEUED,
+                        and_(
+                            AgentRun.status == AgentRunStatus.RUNNING, AgentRun.started_at < stale
+                        ),
+                    ),
+                )
+                .values(status=AgentRunStatus.RUNNING, started_at=func.now())
+                .returning(AgentRun.id)
+                .execution_options(synchronize_session=False)
+            )
+            if claimed is None:
+                current = await session.scalar(select(AgentRun.status).where(AgentRun.id == run_id))
+                return "busy" if current == AgentRunStatus.RUNNING else "already_done"
+            run = await session.get_one(AgentRun, run_id)
+            trigger = await session.get_one(Message, run.trigger_message_id)
+            tenant = await session.get_one(Tenant, tenant_id)
+            await session.commit()
+            return Claimed(trigger.content, tenant, run.conversation_id)
+
+    async def save(self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult) -> Outcome:
+        """The reply, the run's result and the conversation's status, all or nothing."""
+        async with tenant_session(tenant_id, factory=self.sessions) as session:
+            run = await session.get_one(AgentRun, run_id)
+            conversation = await session.get_one(Conversation, run.conversation_id)
+            session.add(
+                Message(
+                    conversation_id=conversation.id,
+                    sender=MessageSender.AI,
+                    content=result.answer,
+                    agent_run_id=run.id,
+                )
+            )
+            run.status = AgentRunStatus.SUCCEEDED
+            run.finished_at = func.now()
+            run.error = None
+            run.input_tokens, run.output_tokens = result.input_tokens, result.output_tokens
+            conversation.last_message_at = func.now()
+            if result.stop_reason != "answered":  # the agents handed over: a person takes it
+                conversation.status = ConversationStatus.HUMAN_HANDLING
+            try:
+                await session.commit()
+            except IntegrityError:
+                # The unique reply per run: another worker finished this run first.
+                await session.rollback()
+                logger.warning("Run %s already has a reply; this one is dropped", run_id)
+                return "already_done"
+        return "answered"
+
+    async def record_failure(
+        self, tenant_id: uuid.UUID, run_id: uuid.UUID, exc: Exception, *, last: bool
+    ) -> None:
+        """Queued again for the next delivery, or, on the last one, failed for good: the
+        conversation then needs a person, since no reply is coming."""
+        async with tenant_session(tenant_id, factory=self.sessions) as session:
+            run = await session.get_one(AgentRun, run_id)
+            run.error = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_LENGTH]
+            if last:
+                run.status = AgentRunStatus.FAILED
+                run.finished_at = func.now()
+                conversation = await session.get_one(Conversation, run.conversation_id)
+                conversation.status = ConversationStatus.HUMAN_HANDLING
+            else:
+                run.status = AgentRunStatus.QUEUED
+            await session.commit()

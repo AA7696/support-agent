@@ -24,6 +24,7 @@ from support_agent.auth.tokens import MIN_SECRET_LENGTH, InvalidToken, TokenClai
 from support_agent.config import settings
 from support_agent.db.models import User
 from support_agent.db.session import SessionFactory, engine, tenant_session
+from support_agent.queue import JobQueue, default_queue
 
 
 def get_engine() -> AsyncEngine:
@@ -32,6 +33,11 @@ def get_engine() -> AsyncEngine:
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
     return SessionFactory
+
+
+def get_queue() -> JobQueue:
+    """The agent-runs queue (Step 5.1). Tests swap in a fake."""
+    return default_queue()
 
 
 def jwt_secret() -> str:

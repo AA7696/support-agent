@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import FastAPI
 
-from support_agent.api import auth, conversations, health
+from support_agent.api import auth, conversations, health, messages
 from support_agent.api.deps import jwt_secret
 from support_agent.api.errors import register_error_handlers
 from support_agent.config import settings
@@ -27,6 +27,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(conversations.router)
+    app.include_router(messages.router)
     return app
 
 

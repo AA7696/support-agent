@@ -6,29 +6,32 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 4.4 (supervisor), 2026-12-07.
+**Last updated:** after Step 5.1 (SQS queue and worker process), 2026-12-07.
 
 ---
 
 ## 1. The whole system today
 
-There are two separate ways in. Nothing connects them yet: a customer's question never becomes a stored conversation. Step 5.1 joins them through the queue.
+A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
 ```mermaid
 flowchart LR
     subgraph people[People]
-        dev["Developer at the terminal<br/>(stands in for the customer)"]
+        cust["Customer<br/>(curl today; chat widget 7.1)"]
+        dev["Developer at the terminal"]
         staff["Support staff<br/>(curl / Swagger UI today)"]
     end
 
     subgraph backend["backend/ (support_agent)"]
+        api["support-api :8002<br/>FastAPI"]
+        worker["support-worker<br/>worker/main.py · jobs.py"]
         cli["support-agent-ask<br/>ask_cli.py"]
         agentgraph["Routed agent graph<br/>routed_agent.py"]
         tools["Tools<br/>store_tools.py · tools.py"]
         client["StoreClient<br/>store_client.py (httpx2)"]
-        api["support-api :8002<br/>FastAPI"]
-        worker["support-worker<br/>(startup check only)"]
     end
+
+    sqs["ElasticMQ (SQS)<br/>agent-runs → agent-runs-dlq"]
 
     subgraph store["store_api/ (someone else's system)"]
         sapi["store-api :8001<br/>FastAPI, bearer token"]
@@ -37,37 +40,70 @@ flowchart LR
     openai(["OpenAI<br/>Responses API"])
 
     subgraph pg["Postgres 17 + pgvector (Docker)"]
-        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages … (tenant-scoped)")]
+        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs … (tenant-scoped)")]
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
 
     redis["Redis"]:::idle
-    sqs["ElasticMQ (SQS)"]:::idle
 
+    cust -->|"POST /public/{slug}/messages"| api
+    api -->|"message + queued run"| supportdb
+    api -->|"job: run id + tenant id"| sqs
+    sqs -->|"long poll"| worker
+    worker -->|"claim run · save reply"| supportdb
+    worker --> agentgraph
     dev -->|question| cli --> agentgraph
     agentgraph <-->|triage, manager, worker,<br/>merge, supervisor calls| openai
     agentgraph --> tools --> client
     client -->|"GET /orders/{n}<br/>/shipments · /payments"| sapi --> storedb
 
-    staff -->|"POST /auth/login<br/>GET /conversations"| api --> supportdb
-    worker -.->|"reads jobs (5.1)"| sqs
-    api -.->|"enqueues messages (5.1)"| sqs
+    staff -->|"POST /auth/login<br/>GET /conversations"| api
     api -.->|"live updates (5.3)"| redis
 
     classDef idle fill:#eee,stroke:#999,color:#777
 ```
 
-## 2. One customer message through the agents
+## 2. A customer message through the queue
 
-What happens for `uv run support-agent-ask "Refund ORD-10007 and change the address on ORD-10005"` (the default `--engine triage`).
+`POST /public/demo-store/messages` returns in milliseconds; the answer is written about half a minute later.
+
+```mermaid
+sequenceDiagram
+    participant C as Customer
+    participant A as support-api
+    participant DB as support DB
+    participant Q as agent-runs (SQS)
+    participant W as support-worker
+    participant G as Agent graph
+
+    C->>A: POST /public/{slug}/messages (email, content)
+    A->>DB: customer, conversation, message, agent run (queued): commit
+    A->>Q: send {agent_run_id, tenant_id} (after the commit)
+    A-->>C: 202 Accepted (ids) · 503 if the send failed (run marked failed)
+    W->>Q: receive (long poll, up to 20 s)
+    Q-->>W: job (hidden from others for 300 s)
+    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned)
+    Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
+    W->>G: run_routed(message, tenant's store tools)
+    G-->>W: AgentResult
+    W->>DB: reply (unique per run) + run succeeded + conversation status: one commit
+    W->>Q: delete the job
+    Note over W,Q: the graph raises → no delete: delivered again after 300 s;<br/>3rd receive fails → run failed, conversation to a person, job → agent-runs-dlq
+```
+
+While a person handles the conversation (`human_handling`, `needs_approval`), the message is saved but no run is queued.
+
+## 3. One customer message through the agents
+
+What the graph does with a message, from the worker or from `uv run support-agent-ask "Refund ORD-10007 and change the address on ORD-10005"` (the default `--engine triage`).
 
 ```mermaid
 flowchart TD
     q["Customer message"] --> triage["<b>triage</b> (gpt-5-mini)<br/>structured output: Triage form<br/>1–3 requests, each with a category and part"]
     triage --> plan["<b>plan()</b><br/>group parts by department<br/>escalate on failure, confidence &lt; 0.7<br/>or no department"]
     plan -->|escalate| esc["<b>escalation</b><br/>hand-over reply"]
-    plan -->|"Send(orders, parts)"| orders["<b>Orders department</b><br/>subgraph, see §3"]
-    plan -->|"Send(billing, parts)"| billing["<b>Billing department</b><br/>subgraph, see §3"]
+    plan -->|"Send(orders, parts)"| orders["<b>Orders department</b><br/>subgraph, see §4"]
+    plan -->|"Send(billing, parts)"| billing["<b>Billing department</b><br/>subgraph, see §4"]
     orders -->|"department_results<br/>(list reducer)"| merge
     billing -->|"department_results<br/>(list reducer)"| merge
     merge["<b>merge</b><br/>latest reply per department<br/>1 department: pass reply through<br/>several or unhandled parts: 1 model call"]
@@ -80,12 +116,12 @@ flowchart TD
     sup -->|"retry: no department at fault"| merge
     ans["AgentResult<br/>answer, stop reason, every attempt,<br/>reviews, tokens, seconds"]
     esc --> ans
-    ans --> out["Printed trace (round by round) + answer in the terminal"]
+    ans --> out["worker: saved as the reply · ask command: printed trace + answer"]
 ```
 
 The two `Send` branches run **at the same time**. `merge` runs once per round, after every branch sent in that round has finished. A hand-over reply that a department wrote itself skips the supervisor (no model wrote it) and goes straight to the result.
 
-## 3. Inside a department
+## 4. Inside a department
 
 Each department is the same shape: a manager with no tools that decides, and workers that each have two tools. A worker sees only its task, never the customer's message.
 
@@ -109,7 +145,7 @@ On a retry the manager reads the supervisor's feedback (its previous reply and t
 | Billing | payments | `lookup_order`, `get_payments` |
 | Billing | refunds | `track_shipment`, `search_policy` |
 
-## 4. A tool call down to the store
+## 5. A tool call down to the store
 
 ```mermaid
 sequenceDiagram
@@ -132,7 +168,7 @@ sequenceDiagram
 
 `search_policy` never leaves the process: the policies are text in `tools.py`.
 
-## 5. A staff request to support-api
+## 6. A staff request to support-api
 
 ```mermaid
 sequenceDiagram
@@ -150,22 +186,23 @@ sequenceDiagram
     A-->>U: list of conversations (another tenant's id → 404)
 ```
 
-## 6. Where it is heading
+## 7. Where it is heading
 
 The target flow from the planning diagram. Built parts are solid; dashed parts show the step that adds them.
 
 ```mermaid
 flowchart LR
-    cust["Customer<br/>chat widget (7.1)"] -.->|message| api["support-api"]
-    api -.->|"enqueue (5.1)"| sqs["SQS"]
-    sqs -.->|"job (5.1)"| wk["support-worker"]
-    wk -.->|"runs"| agents["Agent graph<br/>triage → departments → merge"]
+    cust["Customer<br/>chat widget (7.1)"] -->|"message (curl today)"| api["support-api"]
+    api -->|enqueue| sqs["SQS"]
+    sqs -->|job| wk["support-worker"]
+    wk -->|runs| agents["Agent graph<br/>triage → departments → merge"]
     agents -->|draft| sup["supervisor<br/>accuracy, tone, policy"]
     sup -->|"retry ≤ 2"| agents
     sup -.->|"policy check (6.1)"| pol["policy engine"]
     pol -.->|"risky action (6.2)"| human["human approval<br/>dashboard (7.3)"]
     agents -->|tools| store["store-api"]
-    wk -.->|"checkpoints (5.2)"| pg[("Postgres")]
+    wk -->|"reply, run status"| pg[("Postgres")]
+    wk -.->|"checkpoints (5.2)"| pg
     wk -.->|"events (5.3)"| redis["Redis pub/sub"]
     redis -.->|"SSE (5.3)"| dash["Dashboard / widget"]
 ```
@@ -178,3 +215,4 @@ flowchart LR
 |---|---|
 | 4.3 | Doc created. Triage now splits a message into parts; `Send` fans out to Orders and Billing in parallel; `merge` joins the replies. |
 | 4.4 | `merge` now writes a draft that the `supervisor` checks against the tool results. Approve ends the run; a retry sends the departments at fault (or only the merge) round again with feedback, at most twice; otherwise a hand-over. §6's supervisor arrows are now built. |
+| 5.1 | The two halves are joined. `POST /public/{slug}/messages` saves the message and a queued run, then sends a job (ids only) to SQS and returns 202. `support-worker` long-polls, claims the run, runs the graph, saves the reply (one per run) and deletes the job; failures are delivered again and end in the DLQ after 3 receives. New §2; old §2–§6 renumbered §3–§7; §7's queue and worker arrows are now built. |

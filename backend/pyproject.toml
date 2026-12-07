@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.20.1",
+    "boto3>=1.44.19",
     "fastapi>=0.165.2",
     "httpx2>=2.18.0",
     "langgraph>=1.2.25",
@@ -22,7 +23,7 @@ dependencies = [
 [project.scripts]
 # `uv run support-api` starts the HTTP API on 127.0.0.1:8002
 support-api = "support_agent.api.app:main"
-# `uv run support-worker` runs the queue worker (a startup check until Step 5.1)
+# `uv run support-worker` takes agent runs off the queue and answers them (Step 5.1)
 support-worker = "support_agent.worker.main:main"
 # `uv run support-create-user --email ... --name ... --role admin|agent|viewer`
 support-create-user = "support_agent.auth.cli:main"
@@ -44,6 +45,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
+    "types-boto3[sqs]>=1.44.19",
 ]
 
 [tool.ruff]

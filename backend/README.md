@@ -8,7 +8,7 @@ uv sync                  # install dependencies from uv.lock
 uv run alembic upgrade head   # create / update the database schema (run after every pull)
 uv run support-create-user --email you@example.com --name "You" --role admin
 uv run support-api       # HTTP API on http://127.0.0.1:8002 (docs at /docs)
-uv run support-worker    # worker process (a startup check until Step 5.1)
+uv run support-worker    # answers queued messages: needs Postgres, ElasticMQ, OPENAI_API_KEY, store-api
 uv run support-agent-ask "Where is ORD-10002?"   # triage, then a department's manager and workers (needs OPENAI_API_KEY, store-api running)
 uv run support-agent-ask "Where is ORD-10002?" --engine graph  # one LangGraph agent, no triage
 uv run support-agent-ask "Where is ORD-10002?" --engine hand   # the hand-written loop
@@ -33,7 +33,8 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). Departments as subgraphs: a manager (`manager.py`) delegating to workers with two tools each (`departments.py`, Step 4.2). Several requests in one message run their departments in parallel and are merged into one reply (`routed_agent.py`, Step 4.3). A supervisor (`supervisor.py`, Step 4.4) checks every reply against the tool results and sends it back at most twice before a person takes over. The ask command |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
-| `support_agent/worker/` | Worker entry point |
+| `support_agent/worker/` | The worker process (Step 5.1): `main.py` checks what it needs and polls the queue, `jobs.py` handles one job safely even when it arrives twice, `runner.py` runs the triage graph against the tenant's store |
+| `support_agent/queue.py` | The job queue (boto3 over SQS, ElasticMQ locally): a job holds only the run's id and its tenant |
 | `alembic.ini`, `migrations/` | Alembic: the only way the schema is created or changed |
 
 ## Tenants
@@ -115,6 +116,27 @@ tools unchanged, and `run_agent_graph()` returns the same `AgentResult` as `run_
   (`2 * max_steps + 2`) is only a backstop.
 - `tests/test_graph_agent.py` runs every Step 3.1 scenario through both engines and checks
   the results and the requests sent to the model are identical.
+
+## A customer message through the queue (Step 5.1)
+
+```bash
+uv run support-api          # terminal 1
+uv run support-worker       # terminal 2 (store-api running too, for real order data)
+curl -X POST http://127.0.0.1:8002/public/demo-store/messages \
+  -H "Content-Type: application/json" \
+  -d '{"customer_email": "meera@example.com", "content": "How much can I still get refunded for ORD-10007?"}'
+```
+
+The api answers 202 with the conversation, message and agent run ids at once; the worker
+logs `Run <id>: answered` about half a minute later, and staff see the reply and the run in
+`GET /conversations/{id}`. Queue statistics: http://127.0.0.1:9325/statistics/queues.
+
+- A job that fails is not deleted, so SQS delivers it again after the visibility timeout
+  (300 s); after 3 receives it moves to `agent-runs-dlq` and the run is `failed`.
+- Handling a job twice is harmless: the worker claims the run with a compare-and-set
+  update, and a run can have only one reply (`messages.agent_run_id` is unique).
+- `/public/...` has no login yet (identity checks: Step 6.3).
+- Ctrl+C stops the worker after the job in hand; a second Ctrl+C stops it at once.
 
 ## Windows note
 

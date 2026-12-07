@@ -77,7 +77,10 @@ async def test_column_order_puts_ids_first(two_tenants: TwoTenants) -> None:
             )
         ).all()
     assert columns[:2] == ["id", "tenant_id"]
-    assert columns[-1] == "created_at"
+    # created_at closes the columns the table was created with. Postgres appends columns
+    # added by later migrations (ALTER TABLE ADD COLUMN) after it and can't reorder them:
+    # agent_run_id came in Step 5.1.
+    assert columns[columns.index("created_at") :] == ["created_at", "agent_run_id"]
 
 
 async def test_same_customer_email_allowed_in_two_tenants(two_tenants: TwoTenants) -> None:

@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 5.1: SQS queue and worker process** ⏳. Next up: support-api puts each customer message on the queue and support-worker picks it up and runs the agents, so the two halves of the system finally connect.
+**Step 5.2: Saving agent state to Postgres** ⏳. Next up: a LangGraph checkpointer saves the graph's state as it runs, so a run can resume after a crash or a pause, and a conversation can carry its history from one message to the next.
 
 ## Planning (finished 2026-12-04)
 
@@ -44,7 +44,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | | 4.2 Managers and workers as subgraphs (each department a compiled subgraph sharing `question` and `result` with triage; a tool-less manager fills in a per-department delegate-or-reply form; 4 workers with 2 tools each, seeing only their task; delegation cap 3; labelled trace; refunds worker moved to `track_shipment` after a live gap, 257 offline tests + 6 live/store) | ✅ | 2026-12-07 |
 | | 4.3 Parallel branches and merging (triage lists 1–3 requests, `plan()` groups parts by department, `Send` fans out one branch per department, `department_results` with a list reducer, `merge` passes one reply through or combines several in one call, run times in the trace, sharper category wording after a live misroute, 276 offline tests + 7 live/store) | ✅ | 2026-12-07 |
 | | 4.4 Supervisor (gpt-5-mini judge after `merge`, grounded in every tool result; a `Verdict` form approve/retry/escalate with problems by check and department; a retry re-runs only the departments at fault with the critique, or only the merge; capped at 2 retries, then `review_limit`; fails closed; rounds in the trace, 302 offline tests + 9 live/store) | ✅ | 2026-12-07 |
-| 5. Async and live updates | 5.1 SQS queue and worker process | ⏳ | |
+| 5. Async and live updates | 5.1 SQS queue and worker process (`POST /public/{slug}/messages` saves the message and a queued run, commits, sends an ids-only job with boto3 and returns 202; `support-worker` long-polls, claims the run with a compare-and-set, runs the triage graph against the tenant's store, saves one reply per run (unique `messages.agent_run_id`, new migration) and deletes the job; failures are delivered again, the 3rd failure marks the run failed and the job lands in the DLQ; graceful Ctrl+C; 343 offline tests incl. 4 on the real ElasticMQ, end-to-end live run in 26 s) | ✅ | 2026-12-07 |
 | | 5.2 Saving agent state to Postgres | ⏳ | |
 | | 5.3 Redis pub/sub and SSE | ⏳ | |
 | 6. Safety | 6.1 Policy engine | ⏳ | |

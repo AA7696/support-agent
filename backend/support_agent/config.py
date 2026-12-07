@@ -55,6 +55,26 @@ class Settings(BaseSettings):
     supervisor_model: str = "gpt-5-mini"
     supervisor_max_retries: int = Field(default=2, ge=0)
 
+    # The job queue (D-008, Step 5.1): ElasticMQ locally, Amazon SQS on AWS. The api sends
+    # one job per customer message; the worker receives, runs the agents and deletes it.
+    sqs_endpoint_url: str | None = "http://127.0.0.1:9324"  # None on AWS: the real SQS
+    sqs_queue_url: str = "http://127.0.0.1:9324/000000000000/agent-runs"
+    sqs_dlq_url: str = "http://127.0.0.1:9324/000000000000/agent-runs-dlq"
+    aws_region: str = "us-east-1"
+    # Read here, not by boto3 itself: pydantic-settings loads .env into these settings, not
+    # into the process environment. Leave them unset on AWS, where an IAM role signs in.
+    aws_access_key_id: SecretStr | None = None
+    aws_secret_access_key: SecretStr | None = None
+    # Long polling: a receive waits up to this long for a job instead of returning empty.
+    sqs_wait_seconds: int = Field(default=20, ge=0, le=20)
+    # Must match the queue's own settings (docker/elasticmq.conf; Terraform in Phase 9).
+    # A received job stays hidden this long; a run still "running" after it is abandoned
+    # (its worker died) and may be claimed again.
+    sqs_visibility_timeout: int = Field(default=300, ge=1)
+    # On the receive that is the queue's last before the dead-letter queue, a failing run
+    # is marked failed instead of queued again.
+    sqs_max_receives: int = Field(default=3, ge=1)
+
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.
     api_port: int = 8002

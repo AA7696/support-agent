@@ -44,6 +44,12 @@ class NotFound(ApiError):
     status_code = 404
 
 
+class ServiceUnavailable(ApiError):
+    """503: a service we depend on (the job queue) didn't answer. Worth retrying later."""
+
+    status_code = 503
+
+
 def error_body(code: str, message: str, **extra: object) -> dict[str, object]:
     return {"error": {"code": code, "message": message, **extra}}
 

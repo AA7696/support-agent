@@ -16,7 +16,13 @@ from sqlalchemy.orm import selectinload
 from support_agent.api.deps import TenantDb, require
 from support_agent.api.errors import NotFound
 from support_agent.auth.permissions import Permission
-from support_agent.db.models import Conversation, ConversationStatus, MessageSender, User
+from support_agent.db.models import (
+    AgentRunStatus,
+    Conversation,
+    ConversationStatus,
+    MessageSender,
+    User,
+)
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -53,8 +59,25 @@ class ConversationSummary(BaseModel):
     created_at: datetime
 
 
+class AgentRunOut(BaseModel):
+    """One agent run (Step 5.1): queued by the api, run by the worker."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    trigger_message_id: uuid.UUID | None
+    status: AgentRunStatus
+    error: str | None
+    input_tokens: int
+    output_tokens: int
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
 class ConversationDetail(ConversationSummary):
     messages: list[MessageOut]
+    agent_runs: list[AgentRunOut]
 
 
 @router.get("", responses={401: {"description": "Not logged in"}})
@@ -81,7 +104,11 @@ async def get_conversation(
     conversation = await db.scalar(
         select(Conversation)
         .where(Conversation.id == conversation_id)
-        .options(selectinload(Conversation.customer), selectinload(Conversation.messages))
+        .options(
+            selectinload(Conversation.customer),
+            selectinload(Conversation.messages),
+            selectinload(Conversation.agent_runs),
+        )
     )
     if conversation is None:
         # 404, not 403, also for another tenant's conversation: a 403 would confirm the id

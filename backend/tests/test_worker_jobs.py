@@ -1,0 +1,256 @@
+"""Handling one job (Step 5.1): claim, run, save, delete, and what happens when a job
+arrives twice or the agents fail. Real database (rolled back), fake queue, fake agents."""
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import func, select
+
+from support_agent.agents.hand_loop import HANDOVER_REPLY, AgentResult
+from support_agent.db.models import (
+    AgentRun,
+    AgentRunStatus,
+    Conversation,
+    ConversationStatus,
+    Message,
+    MessageSender,
+    Tenant,
+)
+from support_agent.queue import Job
+from support_agent.worker.jobs import JobHandler
+from tests.conftest import TenantData, TwoTenants
+from tests.fake_queue import FakeQueue
+
+pytestmark = pytest.mark.anyio
+
+
+class FakeAgents:
+    """Answers with the given results in order (an exception: raised); records the calls."""
+
+    def __init__(self, *results: AgentResult | Exception):
+        self.results = list(results)
+        self.calls: list[tuple[str, str]] = []
+
+    async def __call__(self, question: str, tenant: Tenant) -> AgentResult:
+        self.calls.append((question, tenant.slug))
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def answered(text: str = "It arrives tomorrow.") -> AgentResult:
+    return AgentResult(text, "answered")
+
+
+@dataclass
+class Setup:
+    tenants: TwoTenants
+    queue: FakeQueue
+    job: Job
+
+    def handler(self, agents: FakeAgents, max_receives: int = 3) -> JobHandler:
+        return JobHandler(
+            queue=self.queue,
+            sessions=self.tenants.sessions,
+            run_agents=agents,
+            max_receives=max_receives,
+            stale_after=timedelta(seconds=150),
+        )
+
+    async def run(self) -> AgentRun:
+        async with self.tenants.session_for(self.tenants.a) as s:
+            return await s.get_one(AgentRun, self.job.agent_run_id)
+
+    async def conversation(self) -> Conversation:
+        async with self.tenants.session_for(self.tenants.a) as s:
+            return await s.get_one(Conversation, self.tenants.a.conversation.id)
+
+    async def replies(self) -> list[Message]:
+        async with self.tenants.session_for(self.tenants.a) as s:
+            rows = await s.scalars(select(Message).where(Message.sender == MessageSender.AI))
+            return list(rows)
+
+
+async def queued_run(tenants: TwoTenants, data: TenantData) -> AgentRun:
+    """A queued run for the customer's message in `data`'s conversation, as the api makes."""
+    async with tenants.session_for(data) as s:
+        trigger = await s.scalar(
+            select(Message).where(Message.conversation_id == data.conversation.id)
+        )
+        assert trigger is not None
+        run = AgentRun(conversation_id=data.conversation.id, trigger_message_id=trigger.id)
+        s.add(run)
+        await s.commit()
+        return run
+
+
+@pytest.fixture
+async def setup(two_tenants: TwoTenants) -> Setup:
+    run = await queued_run(two_tenants, two_tenants.a)
+    return Setup(two_tenants, FakeQueue(), Job(run.id, two_tenants.a.tenant.id))
+
+
+# --- The normal path -------------------------------------------------------------------
+
+
+async def test_a_job_is_answered_saved_and_deleted(setup: Setup) -> None:
+    agents = FakeAgents(answered())
+    received = setup.queue.deliver(setup.job)
+    assert await setup.handler(agents).handle(received) == "answered"
+
+    assert agents.calls == [("Where is my shop-a order?", "shop-a")]  # the trigger, its tenant
+    [reply] = await setup.replies()
+    assert (reply.content, reply.agent_run_id) == ("It arrives tomorrow.", setup.job.agent_run_id)
+    run = await setup.run()
+    assert run.status == AgentRunStatus.SUCCEEDED
+    assert run.started_at is not None and run.finished_at is not None
+    assert setup.queue.deleted == [received.receipt_handle]
+    assert (await setup.conversation()).status == ConversationStatus.AI_HANDLING
+
+
+async def test_the_runs_tokens_are_saved(setup: Setup) -> None:
+    from support_agent.agents.hand_loop import Step
+
+    result = AgentResult("Hi", "answered", [Step(1, "Hi", [], 120, 30)])
+    await setup.handler(FakeAgents(result)).handle(setup.queue.deliver(setup.job))
+    run = await setup.run()
+    assert (run.input_tokens, run.output_tokens) == (120, 30)
+
+
+async def test_a_hand_over_sends_the_reply_and_passes_the_conversation_to_a_person(
+    setup: Setup,
+) -> None:
+    agents = FakeAgents(AgentResult(HANDOVER_REPLY, "review_limit"))
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "answered"
+    assert [m.content for m in await setup.replies()] == [HANDOVER_REPLY]
+    assert (await setup.run()).status == AgentRunStatus.SUCCEEDED  # the run itself worked
+    assert (await setup.conversation()).status == ConversationStatus.HUMAN_HANDLING
+
+
+# --- The same job twice ----------------------------------------------------------------
+
+
+async def test_a_job_delivered_again_after_it_was_done_does_nothing_twice(setup: Setup) -> None:
+    agents = FakeAgents(answered())
+    handler = setup.handler(agents)
+    first = setup.queue.deliver(setup.job)
+    again = setup.queue.deliver(setup.job, message_id="msg-2")  # e.g. sent twice
+
+    assert await handler.handle(first) == "answered"
+    assert await handler.handle(again) == "already_done"
+    assert len(agents.calls) == 1  # the agents ran once
+    assert len(await setup.replies()) == 1  # one reply
+    assert setup.queue.deleted == [first.receipt_handle, again.receipt_handle]
+
+
+async def test_two_workers_finishing_the_same_run_post_one_reply(setup: Setup) -> None:
+    """The last line of defence: both claimed (one thought the other dead) and both
+    finished. The unique reply per run refuses the second save."""
+    handler = setup.handler(FakeAgents())
+    assert (
+        await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("A")) == "answered"
+    )
+    assert (
+        await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("B"))
+        == "already_done"
+    )
+    assert [m.content for m in await setup.replies()] == ["A"]
+
+
+async def test_a_run_another_worker_is_on_is_left_alone(setup: Setup) -> None:
+    async with setup.tenants.session_for(setup.tenants.a) as s:
+        run = await s.get_one(AgentRun, setup.job.agent_run_id)
+        run.status, run.started_at = AgentRunStatus.RUNNING, func.now()
+        await s.commit()
+    agents = FakeAgents(answered())
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "busy"
+    assert agents.calls == []
+    assert setup.queue.deleted == []  # it comes back later, when the run may be finished
+
+
+async def test_an_abandoned_run_is_claimed_again(setup: Setup) -> None:
+    """A worker died mid-run: SQS delivers the job again after the visibility timeout, and
+    the run, still "running" since long ago, is taken over."""
+    async with setup.tenants.session_for(setup.tenants.a) as s:
+        run = await s.get_one(AgentRun, setup.job.agent_run_id)
+        run.status = AgentRunStatus.RUNNING
+        run.started_at = datetime.now(UTC) - timedelta(seconds=301)
+        await s.commit()
+    agents = FakeAgents(answered())
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "answered"
+    assert len(agents.calls) == 1
+
+
+# --- Failures and the dead-letter queue --------------------------------------------------
+
+
+async def test_a_failure_leaves_the_job_for_another_try(setup: Setup) -> None:
+    agents = FakeAgents(TimeoutError("OpenAI is slow"))
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "will_retry"
+    run = await setup.run()
+    assert (run.status, run.error) == (AgentRunStatus.QUEUED, "TimeoutError: OpenAI is slow")
+    assert setup.queue.deleted == []  # SQS delivers it again after the visibility timeout
+
+
+async def test_the_retry_after_a_failure_answers(setup: Setup) -> None:
+    agents = FakeAgents(TimeoutError("slow"), answered())
+    handler = setup.handler(agents)
+    assert await handler.handle(setup.queue.deliver(setup.job)) == "will_retry"
+    assert await handler.handle(setup.queue.deliver(setup.job)) == "answered"
+    run = await setup.run()
+    assert (run.status, run.error) == (AgentRunStatus.SUCCEEDED, None)
+
+
+async def test_failing_on_the_last_receive_marks_the_run_failed(setup: Setup) -> None:
+    agents = FakeAgents(*(RuntimeError(f"boom {n}") for n in (1, 2, 3)))
+    handler = setup.handler(agents, max_receives=3)
+    outcomes = [await handler.handle(setup.queue.deliver(setup.job)) for _ in range(3)]
+
+    assert outcomes == ["will_retry", "will_retry", "failed"]
+    run = await setup.run()
+    assert (run.status, run.error) == (AgentRunStatus.FAILED, "RuntimeError: boom 3")
+    assert run.finished_at is not None
+    assert setup.queue.deleted == []  # never deleted: SQS moves it to the DLQ
+    # No reply is coming, so a person has to answer.
+    assert (await setup.conversation()).status == ConversationStatus.HUMAN_HANDLING
+    assert await setup.replies() == []
+
+
+async def test_a_long_error_is_cut_short(setup: Setup) -> None:
+    await setup.handler(FakeAgents(ValueError("x" * 5000))).handle(setup.queue.deliver(setup.job))
+    assert len((await setup.run()).error or "") == 2000
+
+
+# --- Jobs that can't be done -------------------------------------------------------------
+
+
+async def test_a_message_that_is_not_a_job_is_left_for_the_dlq(setup: Setup) -> None:
+    agents = FakeAgents()
+    received = setup.queue.deliver("not json at all")
+    assert await setup.handler(agents).handle(received) == "malformed"
+    assert setup.queue.deleted == []
+
+
+async def test_a_job_naming_another_tenants_run_touches_nothing(setup: Setup) -> None:
+    other = Job(setup.job.agent_run_id, setup.tenants.b.tenant.id)  # shop-b, shop-a's run
+    agents = FakeAgents(answered())
+    assert await setup.handler(agents).handle(setup.queue.deliver(other)) == "already_done"
+    assert agents.calls == []
+    assert (await setup.run()).status == AgentRunStatus.QUEUED
+
+
+async def test_a_job_for_a_run_that_does_not_exist_is_deleted(setup: Setup) -> None:
+    missing = Job(uuid.uuid4(), setup.job.tenant_id)
+    received = setup.queue.deliver(missing)
+    assert await setup.handler(FakeAgents()).handle(received) == "already_done"
+    assert setup.queue.deleted == [received.receipt_handle]
+
+
+def test_job_bodies_round_trip_and_bad_ones_are_none() -> None:
+    job = Job(uuid.uuid4(), uuid.uuid4())
+    assert Job.from_body(job.to_body()) == job
+    for bad in ["", "[]", "{}", '{"agent_run_id": "x", "tenant_id": "y"}', "null"]:
+        assert Job.from_body(bad) is None

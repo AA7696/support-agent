@@ -130,7 +130,9 @@ class Conversation(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     messages: Mapped[list["Message"]] = relationship(
         back_populates="conversation", order_by="Message.created_at"
     )
-    agent_runs: Mapped[list["AgentRun"]] = relationship(back_populates="conversation")
+    agent_runs: Mapped[list["AgentRun"]] = relationship(
+        back_populates="conversation", order_by="AgentRun.created_at"
+    )
 
 
 class Message(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
@@ -144,6 +146,12 @@ class Message(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     sender: Mapped[MessageSender] = mapped_column(status_column(MessageSender))
     author_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     content: Mapped[str] = mapped_column(Text)
+    # For an AI reply: the run that wrote it (Step 5.1). Unique, so a run can never post
+    # two replies, even if two workers finish the same job. use_alter: agent_runs already
+    # points at messages (trigger_message_id), so the two tables refer to each other.
+    agent_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("agent_runs.id", use_alter=True), unique=True
+    )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 

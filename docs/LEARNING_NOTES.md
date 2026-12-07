@@ -738,3 +738,40 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 7. Why does the fixed hand-over reply skip the supervisor?
 8. `department_results` still uses `operator.add`. How does merge avoid using a department's rejected reply?
 9. What would go wrong if the prompt didn't say that "1499.00" and "₹1,499" are the same value?
+
+
+## Step 5.1: SQS queue and worker process
+
+**What was built:** a customer message posted to the api is saved and queued, the api answers 202 at once, and a separate worker process answers it about half a minute later.
+
+**Producer and consumer.** The api *produces* jobs; the worker *consumes* them. They share nothing but the queue and the database, so each can be restarted, scaled or slow without the other noticing. A web request now takes milliseconds however long the agents take.
+
+**A job is only ids.** `{agent_run_id, tenant_id}`. The database holds everything else, so the queue never has a stale or private copy of anything, and the worker opens a session for the job's tenant: a job naming another tenant's run simply finds nothing.
+
+**Commit, then send.** If the api sent first, a fast worker could look for a run that isn't committed yet. Sending after the commit has its own gap: the send can fail. Then the run is marked failed and the customer gets a 503, instead of a run that stays queued with no job. (The textbook fix for that gap is a transactional outbox: a table written in the same transaction, sent by a separate relay.)
+
+**Visibility timeout, not removal.** Receiving a message only hides it (300 s here). The worker deletes it once the work is saved. If the worker crashes, nothing needs cleaning up: the message reappears and someone else takes it.
+
+**At least once, so idempotent.** SQS can deliver a job twice: a crash after saving but before deleting, a run longer than the visibility timeout, or the same job sent twice. Three things make that harmless:
+- **Claim** with a compare-and-set: `UPDATE … SET status='running' WHERE status='queued' RETURNING id`. Only one worker gets a row back. A run still "running" after half the visibility timeout is taken as abandoned and can be claimed again.
+- **One reply per run,** enforced by the database: `messages.agent_run_id` is unique. Even two workers that both finish can't post twice.
+- **Delete last.** A job that comes back finds its run finished and is just deleted.
+
+**Retries and the dead-letter queue.** A failing job is simply not deleted, so SQS delivers it again. The queue counts receives; after the 3rd it moves the job to `agent-runs-dlq` instead. The worker reads `ApproximateReceiveCount`, so on the last try it marks the run failed and hands the conversation to a person. Without a DLQ, a job that always fails would be retried forever.
+
+**Short transactions.** The claim and the save each open their own session. No database transaction stays open during the minute the agents run.
+
+**Graceful shutdown.** The first Ctrl+C (or SIGTERM, which ECS sends) sets an event; the loop finishes the job in hand and stops. If the worker is killed anyway, the job comes back after its visibility timeout, which the claim already handles.
+
+**Testing a queue.** A fake queue covers the logic; the real ElasticMQ covers the behaviour: each test creates its own queue and DLQ with a 1-second visibility timeout, so "fails 3 times, lands in the DLQ" takes 7 seconds, not 15 minutes. Breaking the code on purpose (claim ignores the status, delete on failure, never mark failed, no reclaim) made the matching tests fail every time.
+
+### Test yourself
+1. Why does the api answer 202 and not 200? What does the customer get in the body?
+2. Why does the job carry only ids? Name two things that would go wrong if it carried the message text and the customer's details.
+3. Why commit before sending, and what does the api do if the send then fails?
+4. A worker crashes halfway through a run. What happens to the job and the run, step by step?
+5. The same job arrives twice. Which three things stop the reply being posted twice?
+6. Why is a "running" run claimable again after half the visibility timeout, not the whole of it?
+7. How does a job end up in the dead-letter queue, and what does the worker do on its last try?
+8. Why doesn't the worker keep a database transaction open while the agents run?
+9. What does the first Ctrl+C do to the worker, and why is a second one still safe?
