@@ -5,7 +5,9 @@ one worker can serve every tenant. The models and limits come from the settings,
 `support-agent-ask`. Every step is checkpointed under the run's thread (Step 5.2), so a
 run that was cut off continues where it stopped, and each finished node is reported to
 `on_step` for the live updates (Step 5.3). Every tool call is checked against the
-tenant's policy rules, with facts from the same store, and recorded (Step 6.1).
+tenant's policy rules, with facts from the same store, and recorded (Step 6.1). An
+action that needs a person pauses the run; a resumed run carries the people's
+decisions (Step 6.2).
 """
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -18,6 +20,7 @@ from support_agent.agents.store_client import StoreClient, resolve_secret
 from support_agent.agents.store_tools import make_tools
 from support_agent.agents.supervisor import OpenAISupervisorModel
 from support_agent.agents.triage import OpenAITriageModel
+from support_agent.approvals import PausingApprover
 from support_agent.config import settings
 from support_agent.db.models import Tenant
 from support_agent.events import StepCallback
@@ -50,7 +53,12 @@ class GraphRunner:
                 model=self.model,
                 supervisor_model=self.supervisor_model,
                 tools=make_tools(store, run_key=policy.run_key),
-                policy=StorePolicy(policy.rules, store, recorder=policy.record),
+                policy=StorePolicy(
+                    policy.rules,
+                    store,
+                    recorder=policy.record,
+                    approver=PausingApprover(policy.approvals) if policy.approvals else None,
+                ),
                 max_steps=settings.agent_max_steps,
                 max_delegations=settings.manager_max_delegations,
                 max_retries=settings.supervisor_max_retries,
@@ -58,4 +66,5 @@ class GraphRunner:
                 checkpointer=self.checkpointer,
                 thread_id=thread_id,
                 on_step=on_step,
+                decisions=policy.decisions,
             )

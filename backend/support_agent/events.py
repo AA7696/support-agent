@@ -43,7 +43,14 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-RunStatus = Literal["started", "answered", "handed_over", "will_retry", "failed"]
+RunStatus = Literal[
+    "started",
+    "answered",
+    "handed_over",
+    "waiting_approval",  # paused until a person decides (Step 6.2)
+    "will_retry",
+    "failed",
+]
 
 
 class RunEvent(BaseModel):

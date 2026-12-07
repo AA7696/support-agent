@@ -27,13 +27,14 @@ environment variables or the repo's `.env` (see `.env.example`).
 |---|---|
 | `support_agent/config.py` | Settings from the environment; nothing secret has a default |
 | `support_agent/db/base.py` | Base class, UUID / timestamp / tenant mixins |
-| `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls, policies |
+| `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls, policies, approvals |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
 | `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). Departments as subgraphs: a manager (`manager.py`) delegating to workers with two tools each (`departments.py`, Step 4.2). Several requests in one message run their departments in parallel and are merged into one reply (`routed_agent.py`, Step 4.3). A supervisor (`supervisor.py`, Step 4.4) checks every reply against the tool results and sends it back at most twice before a person takes over. The ask command |
 | `support_agent/policy.py` | The policy engine (Step 6.1): `PolicyRules` (each tenant's rules, stored in `policies`), the pure `check()` deciding allow / deny / needs_approval, and `StorePolicy`, which fetches the facts for an action from the store, fails closed and records each decision in `tool_calls`. `hand_loop.run_tool()` asks it before every tool call |
+| `support_agent/approvals.py` | Human approval (Step 6.2): what a paused action asks (`ApprovalRequest`) and what a person decided (`ApprovalDecision`); `PausingApprover` opens the approval and pauses the run with LangGraph's `interrupt()` until someone decides |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
-| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
+| `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, `/public/{slug}/messages`, `/approvals`, the auth dependencies, the error shape |
 | `support_agent/worker/` | The worker process (Step 5.1): `main.py` checks what it needs and polls the queue, `jobs.py` handles one job safely even when it arrives twice, `runner.py` runs the triage graph against the tenant's store |
 | `support_agent/queue.py` | The job queue (boto3 over SQS, ElasticMQ locally): a job holds only the run's id and its tenant |
 | `alembic.ini`, `migrations/` | Alembic: the only way the schema is created or changed |
@@ -73,7 +74,8 @@ the password can't be piped in.
 
 Errors everywhere use `{"error": {"code": ..., "message": ...}}` (`not_authenticated`,
 `invalid_token`, `invalid_credentials`, `forbidden`, `conversation_not_found`,
-`invalid_request`, `not_found`, `internal_error`).
+`invalid_request`, `not_found`, `internal_error`, and for approvals `approval_not_found`,
+`approval_decided`, `edit_not_allowed`, `edit_not_lower`, `queue_unavailable`).
 
 ## The hand-written agent (Step 3.1)
 
@@ -167,7 +169,8 @@ The worker publishes each run's progress to a Redis stream per conversation
 curl -N -H "Authorization: Bearer <token>"   http://127.0.0.1:8002/conversations/<conversation id>/events
 ```
 
-- `event: run` (`started`, `answered`, `handed_over`, `will_retry`, `failed`), `event: step`
+- `event: run` (`started`, `answered`, `handed_over`, `waiting_approval`, `will_retry`,
+  `failed`), `event: step`
   (`agent` and `node`, e.g. `billing/payments` `tools`), `event: reply` (the saved reply).
 - Every event has an `id:`. Reconnect with `-H "Last-Event-ID: <id>"` to get only what came
   after it; without it you get everything kept (about 1,000 events, for a day), then live.
@@ -175,6 +178,30 @@ curl -N -H "Authorization: Bearer <token>"   http://127.0.0.1:8002/conversations
 - Publishing is best effort: with Redis down the worker warns at startup and replies are
   still saved; only the live view is missing.
 - Tests use Redis database 15, so they never touch the dev streams in database 0.
+
+## Human approval (Step 6.2)
+
+When the policy says an action needs a person (a refund over the tenant's limit, a refund
+on an order not delivered yet, anything in `always_approve`), the worker's run pauses at
+that tool call. The run becomes `waiting_approval`, the conversation `needs_approval`, and
+the customer gets a holding reply. Staff then decide:
+
+```bash
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:8002/approvals    # pending, oldest first
+curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json"   -d '{"action": "approve", "note": "Checked the order."}'   http://127.0.0.1:8002/approvals/<approval id>/decision
+```
+
+- `action`: `approve`; `edit` with `amount_rupees` (refunds only, and only lower than
+  asked); or `reject` with a `note`, which the agent passes on to the customer.
+- Deciding needs `actions:approve` (agent or admin); a viewer can list but gets 403.
+  Deciding twice gets 409 `approval_decided`.
+- Who decided, when, what and why are stored in `approvals`; the `tool_calls` row of the
+  call that ran afterwards points at it.
+- Once the run's last pending approval is decided, the run is queued again and the worker
+  resumes it from the pause; the reply follows as usual. `"resumed": true` in the answer
+  says this decision was the last one.
+- `support-agent-ask` can't pause (no checkpointer): it tells the customer a colleague
+  will review the request, as in Step 6.1.
 
 ## Windows note
 

@@ -1,5 +1,6 @@
 """POST /auth/login, GET /auth/me and the role checks, over HTTP."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -191,8 +192,16 @@ async def test_token_with_a_user_from_another_tenant_finds_nobody(
 # --- Roles -----------------------------------------------------------------------------
 
 
+def decide_url() -> str:
+    """Deciding an approval that doesn't exist: 404 once past the permission, 403 before."""
+    return f"/approvals/{uuid.uuid4()}/decision"
+
+
+APPROVE = {"action": "approve"}
+
+
 async def test_viewer_cannot_approve_actions(api: AsyncClient, staff: Staff) -> None:
-    r = await api.post("/test-only/approve", headers=await login(api, staff.viewer_a))
+    r = await api.post(decide_url(), json=APPROVE, headers=await login(api, staff.viewer_a))
     assert r.status_code == 403
     assert r.json() == {
         "error": {"code": "forbidden", "message": "Your role (viewer) can't do this"}
@@ -204,17 +213,17 @@ async def test_agent_and_admin_can_approve_actions(
     api: AsyncClient, staff: Staff, who: str
 ) -> None:
     user: User = getattr(staff, who)
-    r = await api.post("/test-only/approve", headers=await login(api, user))
-    assert r.status_code == 200
-    assert r.json() == {"approved_by": user.email}
+    r = await api.post(decide_url(), json=APPROVE, headers=await login(api, user))
+    assert r.status_code == 404  # past the permission check: there's just no such approval
+    assert r.json()["error"]["code"] == "approval_not_found"
 
 
 async def test_demoted_user_loses_the_permission_at_once(api: AsyncClient, staff: Staff) -> None:
     """The token still says "agent", but the database's current role decides."""
     headers = await login(api, staff.agent_a)
-    assert (await api.post("/test-only/approve", headers=headers)).status_code == 200
+    assert (await api.post(decide_url(), json=APPROVE, headers=headers)).status_code == 404
     await update_user(staff.tenants.sessions, staff.agent_a, role=UserRole.VIEWER)
-    assert (await api.post("/test-only/approve", headers=headers)).status_code == 403
+    assert (await api.post(decide_url(), json=APPROVE, headers=headers)).status_code == 403
 
 
 # --- Startup ---------------------------------------------------------------------------

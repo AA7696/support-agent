@@ -6,13 +6,13 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 6.1 (Policy engine), 2026-12-07.
+**Last updated:** after Step 6.2 (Human approval with pause and resume), 2026-12-07.
 
 ---
 
 ## 1. The whole system today
 
-A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. Every tool call passes the policy engine first, which reads the tenant's rules from the `policies` table, asks the store for the facts behind a cancel or a refund, and writes each decision to `tool_calls`. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
+A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. Every tool call passes the policy engine first, which reads the tenant's rules from the `policies` table, asks the store for the facts behind a cancel or a refund, and writes each decision to `tool_calls`. An action that needs a person pauses the run (its state stays in the checkpoints) and opens a row in `approvals`; staff decide through support-api, which queues the run again, and the worker resumes it from the pause. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
 ```mermaid
 flowchart LR
@@ -28,6 +28,7 @@ flowchart LR
         cli["support-agent-ask<br/>ask_cli.py"]
         agentgraph["Routed agent graph<br/>routed_agent.py"]
         gate{"run_tool + policy engine<br/>policy.py<br/>allow · deny · needs_approval"}
+        pause["PausingApprover<br/>approvals.py<br/>interrupt() until a person decides"]
         tools["Tools<br/>store_tools.py · tools.py"]
         client["StoreClient<br/>store_client.py (httpx2)"]
     end
@@ -41,7 +42,7 @@ flowchart LR
     openai(["OpenAI<br/>Responses API"])
 
     subgraph pg["Postgres 17 + pgvector (Docker)"]
-        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs, tool_calls,<br/>policies … (tenant-scoped)")]
+        supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs, tool_calls,<br/>policies, approvals … (tenant-scoped)")]
         ckpt[("checkpoint tables (same DB)<br/>checkpoints, checkpoint_writes …<br/>thread = tenant + run")]
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
@@ -58,11 +59,15 @@ flowchart LR
     agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
     agentgraph <-->|triage, manager, worker,<br/>merge, supervisor calls| openai
     agentgraph -->|every tool call| gate
-    gate -->|allow only| tools --> client
+    gate -->|"allow, or approved / edited by a person"| tools --> client
+    gate -->|needs_approval| pause
+    pause -->|"open approval (pending)"| supportdb
     gate -->|"facts for an action:<br/>shipments, payments"| client
     client -->|"GET /orders/{n}<br/>/shipments · /payments<br/>POST /cancel · /refunds (Idempotency-Key)"| sapi --> storedb
 
-    staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps"| api
+    staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps<br/>GET /approvals<br/>POST /approvals/{id}/decision"| api
+    api -->|"decision (who, when, why) ·<br/>run queued again when none pending"| supportdb
+    api -->|"resume job: run id + tenant id"| sqs
     api -->|"list a run's checkpoints"| ckpt
     worker -->|"XADD: run status, steps, reply<br/>(best effort)"| redis
     redis -->|"XREAD after Last-Event-ID"| api
@@ -91,7 +96,7 @@ sequenceDiagram
     A-->>C: 202 Accepted (ids) · 503 if the send failed (run marked failed)
     W->>Q: receive (long poll, up to 20 s)
     Q-->>W: job (hidden from others for 300 s)
-    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned) · load the tenant's policy rules
+    W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned) · load the tenant's policy rules<br/>and the decisions on this run's approvals (for a resume)
     W->>R: run started
     Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
     W->>G: run_routed(message, tenant's store tools, policy, thread tenant:{t}:run:{r})
@@ -101,6 +106,11 @@ sequenceDiagram
     G-->>W: on_step(agent, node) as each node finishes
     W->>R: step (main/triage, billing/manager, billing/payments/tools …)
     G-->>W: AgentResult
+    alt paused: stop reason waiting_approval (see §6)
+        W->>DB: run waiting_approval + conversation needs_approval + holding reply (no run id): one commit
+        W->>R: reply (holding), then run waiting_approval
+        W->>Q: delete the job: nothing waits in the queue
+    end
     W->>DB: reply (unique per run) + run succeeded + conversation status: one commit
     W->>R: reply, then run answered / handed_over (after the commit)
     W->>Q: delete the job
@@ -199,12 +209,49 @@ sequenceDiagram
     T-->>R: "₹699 refunded" (or our own words for a 409)
     R->>DB: tool_calls row: decision, rule, rules version, status, result
     R-->>W: result
-    Note over R,W: deny → {"error": "policy_denied", reason} · needs_approval →<br/>{"error": "needs_approval", "nothing has been done yet"}:<br/>the tool never runs, the row says rejected
+    Note over R,W: deny → {"error": "policy_denied", reason}: the tool never runs, the row says rejected.<br/>needs_approval → the run pauses for a person (§6); after the decision the tool runs<br/>(approve, edit) or the model reads {"error": "rejected_by_staff", note}; the row links the approval.<br/>No way to pause (the CLI) → {"error": "needs_approval", "nothing has been done yet"}
 ```
 
 `search_policy` never leaves the process: the policies the customer reads are text in `tools.py`. The rules the engine enforces are data in the `policies` table.
 
-## 6. A staff request to support-api
+## 6. An action waiting for a person
+
+A refund over ₹2,000, from the pause to the reply. The api never runs agents; the worker that resumes may be a different one from the worker that paused.
+
+```mermaid
+sequenceDiagram
+    participant R as run_tool (worker agent)
+    participant AP as PausingApprover
+    participant DB as support DB
+    participant W as support-worker
+    participant Q as agent-runs (SQS)
+    participant U as Staff (agent or admin)
+    participant A as support-api
+
+    R->>AP: ask_person(agent, tool, call id, arguments, rule, reason)
+    AP->>DB: open the approval: get or create on (run, tool, order) → pending
+    AP->>AP: interrupt({approval_id, …}): the run stops, its state already in the checkpoints
+    W->>DB: run waiting_approval · conversation needs_approval · holding reply
+    W->>Q: delete the job
+    U->>A: GET /approvals (read permission): pending, oldest first
+    U->>A: POST /approvals/{id}/decision: approve, edit + amount_rupees, or reject + note (actions:approve)
+    A->>DB: lock the run, then the approval · already decided → 409
+    A->>DB: status, edited arguments, decided_by, decided_at, note
+    Note over A,DB: still another approval pending for this run → done here (resumed: false)
+    A->>DB: last one decided → run queued · conversation ai_handling: commit
+    A->>Q: send the job (after the commit) · send fails → run failed, conversation to a person, 503
+    Q-->>W: job
+    W->>DB: claim the run · load the decided approvals
+    W->>W: run_routed(…, decisions): Command(resume={interrupt id: decision}) for each match
+    Note over R: the paused node runs again from its start:<br/>the approval is found again (not added), then interrupt() returns the decision
+    R->>R: approve → run the tool · edit → run it with the lower amount · reject → rejected_by_staff + note
+    R->>DB: tool_calls row (needs_approval, executed or rejected, approval_id)
+    W->>DB: the run's reply + run succeeded (as in §2)
+```
+
+Two departments can pause in the same run: each has its own interrupt and approval, and the run resumes only once both are decided. The same action asked again later in the run (a supervisor retry) reuses the decision instead of pausing again.
+
+## 7. A staff request to support-api
 
 ```mermaid
 sequenceDiagram
@@ -222,7 +269,7 @@ sequenceDiagram
     A-->>U: list of conversations (another tenant's id → 404)
 ```
 
-## 7. Where it is heading
+## 8. Where it is heading
 
 The target flow from the planning diagram. Built parts are solid; dashed parts show the step that adds them.
 
@@ -236,8 +283,8 @@ flowchart LR
     sup -->|"retry ≤ 2"| agents
     agents -->|"every tool call"| pol["policy engine<br/>tenant's rules"]
     pol -->|"allow"| store["store-api"]
-    pol -.->|"needs_approval: pause (6.2)"| human["human approval<br/>dashboard (7.3)"]
-    human -.->|"approve → resume (6.2)"| store
+    pol -->|"needs_approval: pause"| human["human approval<br/>api today · dashboard queue (7.3)"]
+    human -->|"approve or edit → resume"| store
     wk -->|"reply, run status"| pg[("Postgres")]
     wk -->|checkpoints| pg
     wk -->|events| redis["Redis Streams"]
@@ -257,3 +304,4 @@ flowchart LR
 | 5.2 | The graph now saves a checkpoint after every step in Postgres, under one thread per run (`tenant:{t}:run:{r}`). A worker that reclaims an abandoned run resumes it from the last checkpoint instead of starting over. Staff can list a conversation's steps with `GET /conversations/{id}/steps`. §1 gains the checkpoint tables, §2 shows the resume, and §7's checkpoint arrow is now built. |
 | 5.3 | The worker publishes `run`, `step` and `reply` events to one Redis stream per conversation (best effort, after the database has them). `GET /conversations/{id}/events` streams them to staff as SSE, replaying from `Last-Event-ID` on reconnect, with a ping every 15 s. §1: Redis is no longer idle; §2 shows the publishing and the stream; §7's event arrows are now built (the dashboard and widget come in Phase 7). |
 | 6.1 | Every tool call goes through `run_tool`, which asks the policy engine first: the tenant's rules (new `policies` table) and, for an action, facts fetched from the store. Only `allow` runs the tool; each decision is a `tool_calls` row. Two actions exist now: `cancel_order` (Orders `cancellations`) and `issue_refund` (Billing `refund_desk`), sent as POSTs with an idempotency key. §1 gains the gate, §2 the rules and records, §4 the two workers, §5 is redrawn around the policy, §7's policy arrow is now built (approval stays planned for 6.2). |
+| 6.2 | `needs_approval` now pauses the run: `run_tool` asks a person through the `PausingApprover`, which opens an `approvals` row and calls `interrupt()`. The worker marks the run `waiting_approval`, the conversation `needs_approval`, posts a holding reply and deletes the job. `GET /approvals` and `POST /approvals/{id}/decision` record who decided what and why; the last decision queues the run again, and the worker resumes it with `Command(resume=…)`. §1 gains the approver, the approvals table and the staff decision path; §2 the pause outcome; new §6 shows pause → decision → resume; old §6–§7 renumbered §7–§8; §8's approval arrows are now built (the dashboard queue stays for 7.3). |

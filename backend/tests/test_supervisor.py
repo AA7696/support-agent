@@ -492,3 +492,13 @@ async def test_live_supervisor_approves_a_correct_reply(
     draft = "₹1,499 can still be refunded for ORD-10007. A colleague will take it from there."
     verdict = await live_review(live_tools, live_policy, openai_client, draft)
     assert verdict.action == "approve", verdict.problems
+
+
+def test_the_policy_check_accepts_actions_that_went_through() -> None:
+    """Since agents can act (Steps 6.1-6.2), a draft may say a refund is done, but only
+    on the evidence of the tool's result. The old rule (nobody can change anything) sent
+    a correct "refunded" reply back after a person approved it (live, Step 6.2)."""
+    text = " ".join(SUPERVISOR_INSTRUCTIONS.split())
+    assert "may be called done only when the evidence has that tool's result" in text
+    assert "waiting for a colleague's approval" in text
+    assert "nobody here can change anything" not in text

@@ -888,3 +888,35 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 8. Why is the refund's idempotency key built from the run id and the order, not from the tool call's id?
 9. Why is `check()` written with no I/O, and how does that shape its tests?
 10. Why doesn't the model get to see the name of the rule that refused it?
+
+## Step 6.2: Human approval with pause and resume
+
+**What was built:** when the policy says a person must agree, the run now really stops at that action and waits, for minutes or days, with nothing running. A staff member approves, lowers the amount or rejects it through the api, and the run carries on from exactly that point: the refund goes through, or the agent explains the "no". Every decision is recorded with who made it.
+
+**Interrupts.** LangGraph's `interrupt(value)` stops a run from inside a node. The checkpointer (5.2) has already saved the state, so the run simply ends with "paused, waiting for this". Later, `Command(resume=decision)` on the same thread starts it again, and this time `interrupt()` *returns* the decision, as if it had been waiting all along. No process waits in between: the pause lives in Postgres, and any worker can resume it.
+
+**The node starts over.** LangGraph can't freeze a Python function halfway. On resume it runs the interrupted node again from its first line, and `interrupt()` returns instead of pausing. So everything before it runs twice: the policy check, the fact fetch, opening the approval, and any earlier tool call in the same turn. That code must be safe to repeat. Opening an approval is therefore get-or-create on a unique key (run, tool, order), and refunds keep their idempotency key from 6.1. The rule of thumb is to put `interrupt()` as early as possible and make everything before it idempotent.
+
+**Nested and parallel pauses.** The pause happens deep inside: a tool call, in a worker graph, run inside a department node, in the triage graph. The interrupt still reaches the top, and on resume each level carries on from its own checkpoint (the worker's model isn't asked again). With Orders and Billing both paused, there are two interrupts with their own ids. `Command(resume={id: decision})` can answer one; the run then pauses again for the other.
+
+**An approval record is an audit record.** The `approvals` row says what the agent wanted, which rule asked for a person, and then who decided, when, what (approve, edit, reject) and why. The `tool_calls` row of the call that finally ran, or was refused, points at it. A refund made by a machine and a refund a person approved are equally traceable, and the second also names the person.
+
+**Who resumes.** The api records the decision and puts the run back on the queue; the worker resumes it. The api stays fast and never needs model keys or store tokens; retries, the dead-letter queue and live events work for a resumed run exactly as for a new one. Two people deciding the last two approvals at the same moment could each see the other's as still pending, and then nobody would resume the run. Locking the run row first makes the decisions take turns.
+
+**Feeding a "no" back.** A rejection isn't an error to hide. The paused tool call returns `rejected_by_staff` with the person's note, and the model explains it to the customer like any other tool result. That's why a rejection needs a note: the customer deserves a reason.
+
+**Edit only downward.** A person may approve *less* than the agent asked (a lower refund) but never more. The policy checked the original amount, and an edit must not get around it.
+
+**What live testing found.** The pause, the 403 for a viewer and the single refund all worked first time. But the supervisor still had a rule from before 6.1 ("nobody here can change anything"), so it sent the correct "your refund is done" reply back, and the retry round wrote a wrong one. A prompt written for one step's world quietly broke the next: when the system's abilities change, every prompt that describes them needs checking.
+
+### Test yourself
+1. What does `interrupt()` do to a running graph, and where is the paused run kept while it waits?
+2. On resume, which code runs again, and why? What did this project do so that running it twice is harmless?
+3. Two departments pause at once. How does the worker resume only the one that was decided?
+4. Why does the api queue the run instead of resuming it inside the HTTP request?
+5. Why lock the run row before reading the approval in `POST /approvals/{id}/decision`? Describe the bug it prevents.
+6. What exactly does the audit trail record about a person's decision, and how is it linked to the tool call?
+7. Why must a rejection carry a note, and how does the note reach the customer?
+8. Why may an edit only lower a refund?
+9. A supervisor retry asks for the same refund again with a new tool call id. What happens, and why is that safe?
+10. The CLI can't pause. What does it do on `needs_approval`, and why?

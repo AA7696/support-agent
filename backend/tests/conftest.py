@@ -16,13 +16,13 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from openai import AsyncOpenAI
@@ -47,9 +47,8 @@ from support_agent.agents.store_client import (
 from support_agent.agents.store_tools import make_tools
 from support_agent.agents.tools import Tool
 from support_agent.api.app import create_app
-from support_agent.api.deps import get_session_factory, require
+from support_agent.api.deps import get_session_factory
 from support_agent.auth.passwords import hash_password
-from support_agent.auth.permissions import Permission
 from support_agent.checkpoints import open_checkpointer
 from support_agent.config import settings
 from support_agent.db.models import (
@@ -260,21 +259,10 @@ async def staff(two_tenants: TwoTenants) -> Staff:
 @pytest.fixture
 def app(sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     """The real app, on the rolled-back test sessions, with a known JWT secret. Tests that
-    need more (the checkpointer) add their own dependency overrides.
-
-    It also has POST /test-only/approve, guarded by the approve permission: the real
-    approval endpoint arrives in Step 6.2 with the same `require(...)` on it.
-    """
+    need more (the checkpointer, the queue) add their own dependency overrides."""
     monkeypatch.setattr(settings, "jwt_secret", SecretStr(TEST_JWT_SECRET))
     app = create_app()
     app.dependency_overrides[get_session_factory] = lambda: sessions
-
-    @app.post("/test-only/approve")
-    async def approve(
-        user: Annotated[User, Depends(require(Permission.APPROVE_ACTIONS))],
-    ) -> dict[str, str]:
-        return {"approved_by": user.email}
-
     return app
 
 

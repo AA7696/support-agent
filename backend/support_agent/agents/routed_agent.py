@@ -35,6 +35,7 @@ supervisor, since no model wrote it.
 import logging
 import operator
 import time
+from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Annotated, Any, TypedDict
 
@@ -42,12 +43,13 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Send
+from langgraph.types import Command, Interrupt, Send
 
 from support_agent.agents.departments import DEPARTMENTS, build_department
 from support_agent.agents.graph_agent import DrawingPolicy, _UnusedModel
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
+    HOLDING_REPLY,
     AgentResult,
     DepartmentResult,
     Model,
@@ -332,6 +334,7 @@ async def run_routed(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     thread_id: str | None = None,
     on_step: StepCallback | None = None,
+    decisions: Mapping[str, dict[str, Any]] | None = None,
 ) -> AgentResult:
     """Triage one customer message, answer it in the right departments and have the
     supervisor check the reply. The result also carries the triage form, the plan, every
@@ -347,7 +350,13 @@ async def run_routed(
 
     `on_step(agent, node)` (Step 5.3) is awaited each time a node finishes, at every level:
     `("main", "triage")`, `("billing", "manager")`, `("billing/payments", "tools")`...
-    The worker publishes these as live updates."""
+    The worker publishes these as live updates.
+
+    Pauses (Step 6.2): when an action waits for a person, the run stops and the result's
+    stop reason is "waiting_approval", with the holding reply and the ids of the
+    approvals it waits for. To carry on, call again on the same thread with `decisions`:
+    approval id -> the decision as JSON. Each paused action gets its own decision through
+    Command(resume={interrupt id: decision}); one still undecided pauses again."""
     if (checkpointer is None) != (thread_id is None):
         raise ValueError("give both a checkpointer and a thread id, or neither")
     graph = build_routed_graph(
@@ -365,7 +374,7 @@ async def run_routed(
         checkpointer=checkpointer,
     )
     config: RunnableConfig = {"configurable": {"thread_id": thread_id}} if thread_id else {}
-    initial: RoutedState | None = {
+    initial: RoutedState | Command[Any] | None = {
         "question": question,
         "triage": None,
         "plan": None,
@@ -380,6 +389,8 @@ async def run_routed(
         saved = await graph.aget_state(config)
         if saved.next:  # unfinished: continue it
             initial, resumed = None, True
+            if saved.interrupts:  # paused for people: each interrupt gets its decision
+                initial = Command(resume=resume_values(saved.interrupts, decisions or {}))
         elif saved.values.get("result") is not None:  # finished: nothing left to run
             return finish(saved.values, resumed=True, seconds=0.0)
     started = time.perf_counter()
@@ -401,7 +412,26 @@ async def run_routed(
                 if not node.startswith("__"):  # skip LangGraph's own entries
                     await on_step(agent_label(namespace), node)
     assert final is not None
-    return finish(final, resumed=resumed, seconds=time.perf_counter() - started)
+    seconds = time.perf_counter() - started
+    if checkpointer is not None:
+        paused = (await graph.aget_state(config)).interrupts
+        if paused:
+            waiting = [str(i.value["approval_id"]) for i in paused]
+            result = AgentResult(HOLDING_REPLY, "waiting_approval", waiting_for=waiting)
+            result.seconds, result.resumed = seconds, resumed
+            return result
+    return finish(final, resumed=resumed, seconds=seconds)
+
+
+def resume_values(
+    interrupts: Sequence[Interrupt], decisions: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Interrupt id -> the decision for its approval, for those that have one."""
+    return {
+        i.id: decisions[approval]
+        for i in interrupts
+        if (approval := str(i.value.get("approval_id"))) in decisions
+    }
 
 
 def finish(final: dict[str, Any], *, resumed: bool, seconds: float) -> AgentResult:

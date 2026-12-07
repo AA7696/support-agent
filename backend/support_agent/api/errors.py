@@ -44,6 +44,18 @@ class NotFound(ApiError):
     status_code = 404
 
 
+class Conflict(ApiError):
+    """409: the request clashes with the current state, e.g. deciding twice."""
+
+    status_code = 409
+
+
+class Unprocessable(ApiError):
+    """422: well formed, but not allowed for this record (e.g. an edit that raises a refund)."""
+
+    status_code = 422
+
+
 class ServiceUnavailable(ApiError):
     """503: a service we depend on (the job queue) didn't answer. Worth retrying later."""
 

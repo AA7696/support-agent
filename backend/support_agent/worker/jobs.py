@@ -24,6 +24,13 @@ Why each step is safe to repeat:
   call's decision is written to `tool_calls` as it happens, each in its own short
   session. A tenant without valid rules gets none: every tool is denied (fail closed).
 
+- **Approval** (Step 6.2): a run can end *paused*, waiting for a person to decide on an
+  action (approvals.py). The worker then marks the run waiting_approval and the
+  conversation needs_approval, posts a holding reply and deletes the job: nothing waits
+  in the queue or in memory, the run's state is in its checkpoints. The api queues the run
+  again once every paused action is decided; the claim then loads those decisions and the
+  agents resume from the pause.
+
 - **Live updates** (Step 5.3): the run's status, each finished node and the reply are
   published to the conversation's Redis stream, each after the database has it. Best
   effort: a publish that fails is logged and skipped, never a reason to fail the run.
@@ -36,18 +43,26 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from support_agent.agents.hand_loop import AgentResult
+from support_agent.agents.hand_loop import HOLDING_REPLY, AgentResult
+from support_agent.approvals import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalStore,
+    OpenedApproval,
+)
 from support_agent.checkpoints import thread_id_for
 from support_agent.db.models import (
     AgentRun,
     AgentRunStatus,
+    Approval,
+    ApprovalStatus,
     Conversation,
     ConversationStatus,
     Message,
@@ -74,6 +89,7 @@ logger = logging.getLogger(__name__)
 # What happened to a job, for the log and the tests.
 Outcome = Literal[
     "answered",  # the reply is saved and the job deleted
+    "waiting_approval",  # paused for a person: holding reply saved, job deleted
     "already_done",  # the run had finished (or doesn't exist): job deleted, nothing run
     "busy",  # another worker is running it right now: job left for later
     "will_retry",  # the agents failed: job left, SQS delivers it again
@@ -87,11 +103,15 @@ MAX_ERROR_LENGTH = 2000
 @dataclass(frozen=True)
 class RunPolicy:
     """What the agents need for the policy engine (Step 6.1): the tenant's rules, where to
-    record each decision, and the run's id for refund idempotency keys."""
+    record each decision, and the run's id for refund idempotency keys. Since Step 6.2
+    also where to open approvals and, on a resume, what people decided (approval id ->
+    decision as JSON)."""
 
     rules: PolicyRules
     record: Recorder
     run_key: str
+    approvals: ApprovalStore | None = None
+    decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class AgentRunner(Protocol):
@@ -117,6 +137,8 @@ class Claimed:
     conversation_id: uuid.UUID
     rules: PolicyRules = NO_RULES
     policy_version: int | None = None
+    # The people's decisions on this run's paused actions, for a resume (Step 6.2).
+    decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -153,8 +175,9 @@ class JobHandler:
         async def record(call: ToolCallRecord) -> None:
             await self.record_tool_call(tenant_id, run_id, claim.policy_version, call)
 
-        policy = RunPolicy(claim.rules, record, run_key=str(run_id))
-        await publish(RunEvent(run_id=run_id, status="started"))
+        approvals = DbApprovals(self.sessions, tenant_id, run_id, conversation_id)
+        policy = RunPolicy(claim.rules, record, str(run_id), approvals, claim.decisions)
+        await publish(RunEvent(run_id=run_id, status="started", resumed=bool(claim.decisions)))
         try:
             thread_id = thread_id_for(job.tenant_id, job.agent_run_id)
             result = await self.run_agents(claim.question, claim.tenant, thread_id, on_step, policy)
@@ -169,6 +192,16 @@ class JobHandler:
                 self.max_receives,
             )
             return "failed" if last else "will_retry"
+        if result.stop_reason == "waiting_approval":
+            message_id = await self.pause(job.tenant_id, job.agent_run_id)
+            if message_id is not None:
+                await publish(
+                    ReplyEvent(run_id=run_id, message_id=message_id, content=HOLDING_REPLY)
+                )
+                await publish(RunEvent(run_id=run_id, status="waiting_approval"))
+            await self.queue.delete(received.receipt_handle)
+            logger.info("Run %s: waiting for %s", job.agent_run_id, result.waiting_for)
+            return "waiting_approval"
         saved, message_id = await self.save(job.tenant_id, job.agent_run_id, result)
         if message_id is not None:  # saved by this worker, so announced by it
             await publish(ReplyEvent(run_id=run_id, message_id=message_id, content=result.answer))
@@ -207,8 +240,14 @@ class JobHandler:
             trigger = await session.get_one(Message, run.trigger_message_id)
             tenant = await session.get_one(Tenant, tenant_id)
             rules, version = await self.load_rules(session, tenant_id)
+            decided = await session.scalars(
+                select(Approval).where(
+                    Approval.agent_run_id == run_id, Approval.status != ApprovalStatus.PENDING
+                )
+            )
+            decisions = {str(a.id): decision_of(a).model_dump(mode="json") for a in decided}
             await session.commit()
-            return Claimed(trigger.content, tenant, run.conversation_id, rules, version)
+            return Claimed(trigger.content, tenant, run.conversation_id, rules, version, decisions)
 
     async def load_rules(
         self, session: AsyncSession, tenant_id: uuid.UUID
@@ -248,9 +287,31 @@ class JobHandler:
                     policy_version=version,
                     started_at=call.started_at,
                     finished_at=call.finished_at,
+                    approval_id=call.approval_id,
                 )
             )
             await session.commit()
+
+    async def pause(self, tenant_id: uuid.UUID, run_id: uuid.UUID) -> uuid.UUID | None:
+        """The run waits for people: its status, the conversation's, and a holding reply
+        for the customer, all or nothing. Returns the reply's id, or None if the run had
+        already left "running" (another worker got there first)."""
+        async with tenant_session(tenant_id, factory=self.sessions) as session:
+            run = await session.get_one(AgentRun, run_id)
+            if run.status != AgentRunStatus.RUNNING:
+                return None
+            conversation = await session.get_one(Conversation, run.conversation_id)
+            run.status = AgentRunStatus.WAITING_APPROVAL
+            conversation.status = ConversationStatus.NEEDS_APPROVAL
+            conversation.last_message_at = func.now()
+            # Not tied to the run: its one reply (messages.agent_run_id is unique) is the
+            # real answer, posted after the decision.
+            holding = Message(
+                conversation_id=conversation.id, sender=MessageSender.AI, content=HOLDING_REPLY
+            )
+            session.add(holding)
+            await session.commit()
+            return holding.id
 
     async def save(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult
@@ -301,3 +362,66 @@ class JobHandler:
             else:
                 run.status = AgentRunStatus.QUEUED
             await session.commit()
+
+
+def decision_of(approval: Approval) -> ApprovalDecision:
+    """A decided approval as the decision the paused tool call resumes with."""
+    action = {
+        ApprovalStatus.APPROVED: "approve",
+        ApprovalStatus.EDITED: "edit",
+        ApprovalStatus.REJECTED: "reject",
+    }[approval.status]
+    return ApprovalDecision(
+        action=action,
+        arguments=approval.edited_arguments,
+        note=approval.note or "",
+        approval_id=approval.id,
+    )
+
+
+@dataclass(frozen=True)
+class DbApprovals:
+    """The `approvals` table as the approver's store, for one run. Each open uses its own
+    short session, like the tool-call records."""
+
+    sessions: async_sessionmaker[AsyncSession]
+    tenant_id: uuid.UUID
+    run_id: uuid.UUID
+    conversation_id: uuid.UUID
+
+    async def open(self, request: ApprovalRequest) -> OpenedApproval:
+        async with tenant_session(self.tenant_id, factory=self.sessions) as session:
+            row = await self._find(session, request)
+            if row is None:
+                session.add(
+                    Approval(
+                        agent_run_id=self.run_id,
+                        conversation_id=self.conversation_id,
+                        agent_name=request.agent,
+                        tool_name=request.tool,
+                        subject=request.subject,
+                        call_id=request.call_id,
+                        arguments=request.arguments,
+                        policy_rule=request.rule,
+                        policy_reason=request.reason,
+                    )
+                )
+                try:
+                    await session.commit()
+                except IntegrityError:  # opened at the same moment elsewhere: use that one
+                    await session.rollback()
+                row = await self._find(session, request)
+                assert row is not None
+            decided = row.status != ApprovalStatus.PENDING
+            return OpenedApproval(
+                row.id, row.status, row.call_id, decision_of(row) if decided else None
+            )
+
+    async def _find(self, session: AsyncSession, request: ApprovalRequest) -> Approval | None:
+        return await session.scalar(
+            select(Approval).where(
+                Approval.agent_run_id == self.run_id,
+                Approval.tool_name == request.tool,
+                Approval.subject == request.subject,
+            )
+        )

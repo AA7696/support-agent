@@ -2,17 +2,20 @@
 nothing gets past, facts from the store instead of the model, and failing closed."""
 
 import json
+import uuid
 from datetime import date, timedelta
 from typing import Any
 
 import httpx2
 import pytest
+from langgraph.errors import GraphInterrupt
 from pydantic import BaseModel, ValidationError
 
 from support_agent.agents.departments import DEPARTMENTS
 from support_agent.agents.hand_loop import ToolRequest, ToolRun, run_tool
 from support_agent.agents.store_tools import RefundArgs, make_tools
 from support_agent.agents.tools import Tool
+from support_agent.approvals import ApprovalDecision, ApprovalRequest
 from support_agent.db.models import PolicyDecision
 from support_agent.policy import (
     DEFAULT_RULES,
@@ -162,11 +165,18 @@ class Spy:
 
 
 class FixedPolicy:
-    """Always gives the same decision, or raises; records every call."""
+    """Always gives the same decision, or raises; records every call. `person` is what a
+    person decides when one is asked (Step 6.2): None means the run can't pause."""
 
-    def __init__(self, result: PolicyResult | Exception):
+    def __init__(
+        self,
+        result: PolicyResult | Exception,
+        person: ApprovalDecision | BaseException | None = None,
+    ):
         self.result = result
+        self.person = person
         self.asked: list[tuple[str, str]] = []
+        self.asked_person: list[ApprovalRequest] = []
         self.records: list[ToolCallRecord] = []
 
     async def decide(self, agent: str, tool: str, args: BaseModel) -> PolicyResult:
@@ -174,6 +184,12 @@ class FixedPolicy:
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+    async def ask_person(self, request: ApprovalRequest) -> ApprovalDecision | None:
+        self.asked_person.append(request)
+        if isinstance(self.person, BaseException):
+            raise self.person
+        return self.person
 
     async def record(self, call: ToolCallRecord) -> None:
         self.records.append(call)
@@ -233,6 +249,93 @@ async def test_needs_approval_tells_the_model_nothing_happened_yet() -> None:
     _, output = await poke(FixedPolicy(PolicyResult(NEEDS, "r", "Big.")), Spy())
     assert "Nothing has been done yet" in output["message"]
     assert "colleague" in output["message"]
+
+
+# --- run_tool() and a person's decision (Step 6.2) ----------------------------------------
+
+BIG = PolicyResult(NEEDS, "over_refund_limit", "Big.")
+
+
+async def test_needs_approval_asks_a_person_with_what_the_policy_saw() -> None:
+    policy = FixedPolicy(BIG, ApprovalDecision(action="approve"))
+    await poke(policy, Spy())
+    [request] = policy.asked_person
+    assert (request.agent, request.tool, request.call_id) == ("some.worker", "poke", "call_1")
+    assert (request.arguments, request.rule, request.reason) == (
+        {"order_number": "ORD-1"},
+        "over_refund_limit",
+        "Big.",
+    )
+    assert request.subject == "ORD-1"
+
+
+async def test_approved_runs_the_tool_and_records_who_decided() -> None:
+    approval = uuid.uuid4()
+    spy = Spy()
+    policy = FixedPolicy(BIG, ApprovalDecision(action="approve", approval_id=approval))
+    run, output = await poke(policy, spy)
+    assert spy.ran == 1 and run.ok and output == {"done": "ORD-1"}
+    assert (run.decision, run.approval) == ("needs_approval", "approve")
+    [record] = policy.records
+    assert (record.decision, record.status, record.approval_id) == (NEEDS, "executed", approval)
+
+
+async def test_edited_runs_the_tool_with_the_persons_arguments() -> None:
+    spy = Spy()
+    edit = ApprovalDecision(action="edit", arguments={"order_number": "ORD-2"})
+    run, output = await poke(FixedPolicy(BIG, edit), spy)
+    assert output == {"done": "ORD-2"}
+    assert run.approval == "edit"
+
+
+async def test_edited_arguments_that_dont_fit_the_tool_run_nothing() -> None:
+    spy = Spy()
+    edit = ApprovalDecision(action="edit", arguments={"order_number": 5, "extra": 1})
+    _, output = await poke(FixedPolicy(BIG, edit), spy)
+    assert spy.ran == 0 and output["error"] == "rejected_by_staff"
+
+
+async def test_rejected_runs_nothing_and_passes_the_note_on() -> None:
+    spy = Spy()
+    reject = ApprovalDecision(action="reject", note="Courier claim first.")
+    policy = FixedPolicy(BIG, reject)
+    run, output = await poke(policy, spy)
+    assert spy.ran == 0 and not run.ok
+    assert output["error"] == "rejected_by_staff"
+    assert "Courier claim first." in output["message"]
+    assert "rule" not in output
+    [record] = policy.records
+    assert (record.decision, record.status) == (NEEDS, "rejected")
+
+
+async def test_no_person_to_ask_tells_the_model_a_colleague_will_review() -> None:
+    _, output = await poke(FixedPolicy(BIG, None), Spy())
+    assert output["error"] == "needs_approval"
+
+
+async def test_failing_to_ask_a_person_denies() -> None:
+    spy, policy = Spy(), FixedPolicy(BIG, RuntimeError("approvals table on fire"))
+    run, output = await poke(policy, spy)
+    assert spy.ran == 0
+    assert (output["error"], run.decision, run.rule) == ("policy_denied", "deny", "approval_failed")
+    assert "on fire" not in run.output
+
+
+async def test_the_pause_itself_is_not_caught() -> None:
+    policy = FixedPolicy(BIG, GraphInterrupt())
+    with pytest.raises(GraphInterrupt):
+        await poke(policy, Spy())
+    assert policy.records == []  # nothing recorded while waiting
+
+
+async def test_allowed_and_denied_calls_never_ask_a_person() -> None:
+    allowed = FixedPolicy(PolicyResult(ALLOW, "r", "Fine."), ApprovalDecision(action="approve"))
+    denied = FixedPolicy(PolicyResult(DENY, "r", "No."), ApprovalDecision(action="approve"))
+    spy = Spy()
+    await poke(allowed, spy)
+    _, output = await poke(denied, spy)
+    assert allowed.asked_person == denied.asked_person == []
+    assert spy.ran == 1 and output["error"] == "policy_denied"
 
 
 async def test_unknown_tools_and_bad_arguments_never_reach_the_policy() -> None:

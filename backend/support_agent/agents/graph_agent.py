@@ -35,6 +35,7 @@ from support_agent.agents.hand_loop import (
     run_tool,
 )
 from support_agent.agents.tools import Tool
+from support_agent.approvals import ApprovalDecision, ApprovalRequest
 from support_agent.policy import Policy, PolicyResult, ToolCallRecord
 
 
@@ -172,6 +173,9 @@ class DrawingPolicy:
     """Stands in for the policy when a graph is only drawn: it allows nothing."""
 
     async def decide(self, agent: str, tool: str, args: Any) -> PolicyResult:
+        raise RuntimeError("this graph is only for drawing")
+
+    async def ask_person(self, request: ApprovalRequest) -> ApprovalDecision | None:
         raise RuntimeError("this graph is only for drawing")
 
     async def record(self, call: ToolCallRecord) -> None:

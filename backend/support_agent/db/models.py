@@ -69,6 +69,13 @@ class PolicyDecision(StrEnum):
     NEEDS_APPROVAL = "needs_approval"
 
 
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"  # the run is paused, waiting for a person
+    APPROVED = "approved"  # run as the agent asked
+    EDITED = "edited"  # run with the person's changes (a lower refund amount)
+    REJECTED = "rejected"  # not run; the customer is told why
+
+
 # --- Tables ---------------------------------------------------------------------
 
 
@@ -210,8 +217,40 @@ class ToolCall(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
     error: Mapped[str | None] = mapped_column(Text)
+    # For a call that waited for a person (Step 6.2): the approval that decided it.
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("approvals.id"))
 
     agent_run: Mapped[AgentRun] = relationship(back_populates="tool_calls")
+
+
+class Approval(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
+    """An action that waited for a person (Step 6.2), and what they decided: the audit
+    record of every human decision, and the queue the dashboard lists (Step 7.3).
+
+    Unique per run, tool and subject (the order number): LangGraph re-runs a paused node
+    from its start on resume, and the second open must find the first row, not add one.
+    It also means one decision covers the same action asked again later in the run."""
+
+    __tablename__ = "approvals"
+    __table_args__ = (UniqueConstraint("agent_run_id", "tool_name", "subject"),)
+
+    agent_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"))
+    agent_name: Mapped[str] = mapped_column(String(80))  # e.g. "billing.refund_desk"
+    tool_name: Mapped[str] = mapped_column(String(80))
+    subject: Mapped[str] = mapped_column(String(40))  # e.g. "ORD-10011"
+    call_id: Mapped[str] = mapped_column(String(100))  # the model's tool call that asked
+    arguments: Mapped[dict[str, Any]]  # JSONB: what the agent asked to do
+    policy_rule: Mapped[str] = mapped_column(String(60))  # why a person is needed
+    policy_reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[ApprovalStatus] = mapped_column(
+        status_column(ApprovalStatus), default=ApprovalStatus.PENDING, index=True
+    )
+    # Filled in by the decision, all at once.
+    edited_arguments: Mapped[dict[str, Any] | None]  # JSONB: what runs instead, if edited
+    decided_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    decided_at: Mapped[datetime | None]
+    note: Mapped[str | None] = mapped_column(Text)  # the person's reason
 
 
 class TenantPolicy(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):

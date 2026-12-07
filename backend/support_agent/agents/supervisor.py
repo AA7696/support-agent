@@ -37,10 +37,12 @@ Check the draft for:
   evidence. A fact that contradicts the evidence, or that no tool returned, is a problem.
   The same value in another format is fine (1499.00 and ₹1,499; 2026-12-05 and
   5 December 2026). Leaving out a detail the customer didn't ask about is fine.
-- policy: nobody here can change anything yet, so the draft must not say a refund,
-  cancellation or address change has been done or will certainly happen. Saying that a
-  colleague will take it from there is right. No phone numbers, emails or other contact
-  details, and nothing about how the system works inside.
+- policy: a refund or cancellation may be called done only when the evidence has that
+  tool's result showing it went through (an amount refunded, a status cancelled). If it
+  was refused, is waiting for a colleague's approval, or was never tried, the draft must
+  not say it has been done or will certainly happen. Address changes can't be made here:
+  saying a colleague will take it from there is right. No phone numbers, emails or other
+  contact details, and nothing about how the system works inside.
 - tone: brief, polite and friendly. No blaming the customer.
 
 Approve when the draft has no real problem: don't send back a good reply over wording.

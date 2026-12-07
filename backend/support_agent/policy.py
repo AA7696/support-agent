@@ -3,8 +3,9 @@
     model asks for a tool ─▶ run_tool ─▶ policy.decide(agent, tool, args)
                                             ├ allow           ─▶ the tool runs
                                             ├ deny            ─▶ not run; the model reads why
-                                            └ needs_approval  ─▶ not run; a person must agree
-                                                                 (the run pauses in Step 6.2)
+                                            └ needs_approval  ─▶ the run pauses until a
+                                                                 person decides (Step 6.2,
+                                                                 approvals.py)
 
 Three ideas:
 - **One choke point.** hand_loop.run_tool() is the only place a tool runs, for every
@@ -23,6 +24,7 @@ outcome to a recorder (the worker writes it to `tool_calls`).
 """
 
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -32,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from support_agent.agents.store_client import StoreClient
 from support_agent.agents.store_tools import IST
+from support_agent.approvals import ApprovalDecision, ApprovalRequest, Approver
 from support_agent.db.models import PolicyDecision
 
 logger = logging.getLogger(__name__)
@@ -196,15 +199,22 @@ class ToolCallRecord:
     result: dict[str, Any]
     started_at: datetime
     finished_at: datetime
+    approval_id: uuid.UUID | None = None  # a call that waited for a person (Step 6.2)
 
 
 Recorder = Callable[[ToolCallRecord], Awaitable[None]]
 
 
 class Policy(Protocol):
-    """What run_tool() needs: a decision before the call, a record after it."""
+    """What run_tool() needs: a decision before the call, a person's decision when the
+    policy asks for one, and a record after it."""
 
     async def decide(self, agent: str, tool: str, args: BaseModel) -> PolicyResult: ...
+
+    async def ask_person(self, request: ApprovalRequest) -> ApprovalDecision | None:
+        """A person's decision (Step 6.2). Pauses the run until there is one. None: this
+        run can't pause (no checkpointer), so the model is told a colleague will review."""
+        ...
 
     async def record(self, call: ToolCallRecord) -> None: ...
 
@@ -219,11 +229,13 @@ class StorePolicy:
         *,
         today: date | None = None,
         recorder: Recorder | None = None,
+        approver: Approver | None = None,
     ):
         self.rules = rules
         self.store = store
         self.today = today
         self.recorder = recorder
+        self.approver = approver
 
     async def decide(self, agent: str, tool: str, args: BaseModel) -> PolicyResult:
         today = self.today or datetime.now(IST).date()
@@ -236,6 +248,11 @@ class StorePolicy:
             except Exception:  # not found, store down, a bug: no facts means no action
                 logger.warning("No facts for %s by %s; denying", tool, agent, exc_info=True)
         return check(self.rules, agent, tool, values, facts, today)
+
+    async def ask_person(self, request: ApprovalRequest) -> ApprovalDecision | None:
+        if self.approver is None:
+            return None
+        return await self.approver.ask(request)
 
     async def record(self, call: ToolCallRecord) -> None:
         if self.recorder is None:

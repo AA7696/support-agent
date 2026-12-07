@@ -10,7 +10,8 @@
 The model never runs anything itself: it only *asks* for a tool, and this code decides
 whether and how to run it. Since Step 6.1 that decision is the policy engine's
 (policy.py): run_tool() can't be called without a policy, and nothing runs that the
-policy didn't allow. The model also
+policy didn't allow. Since Step 6.2, an action that needs a person pauses the run until
+one decides (approvals.py), when the run can pause. The model also
 has no memory: every call sends the whole history again, which is why each step costs
 more than the last.
 
@@ -24,11 +25,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from langgraph.errors import GraphBubbleUp
 from openai import AsyncOpenAI
 
 from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
 from support_agent.agents.triage import Department, Plan, Route, TriageTurn
+from support_agent.approvals import ApprovalDecision, ApprovalRequest
 from support_agent.db.models import PolicyDecision, ToolCallStatus
 from support_agent.policy import Policy, PolicyResult, ToolCallRecord
 
@@ -55,6 +58,13 @@ SINGLE_AGENT = "assistant"
 HANDOVER_REPLY = (
     "Sorry, I couldn't sort this out myself. I'm passing your question to a colleague, "
     "who will get back to you shortly."
+)
+
+# What the customer reads while a run waits for a person's approval (Step 6.2). Fixed
+# text: the full reply follows once someone has decided.
+HOLDING_REPLY = (
+    "Thanks for your patience. Part of your request needs a colleague's approval; we'll "
+    "reply here as soon as it has been reviewed."
 )
 
 
@@ -141,6 +151,9 @@ class ToolRun:
     # arguments). Plain strings, so checkpoints need no new classes.
     decision: str = ""
     rule: str = ""
+    # What a person decided, for a call that waited for one (Step 6.2): "approve",
+    # "edit" or "reject"; empty otherwise.
+    approval: str = ""
 
 
 @dataclass
@@ -168,6 +181,7 @@ StopReason = Literal[
     "review_limit",
     "supervisor_escalated",
     "supervisor_failed",
+    "waiting_approval",  # paused until a person decides (Step 6.2); not a final answer
 ]
 
 
@@ -189,6 +203,8 @@ class AgentResult:
     seconds: float = 0.0  # wall-clock time, measured only for triaged messages
     # The run continued from a checkpoint instead of starting over (Step 5.2).
     resumed: bool = False
+    # A paused run (Step 6.2): the approvals it waits for.
+    waiting_for: list[str] = field(default_factory=list)
 
     @property
     def routes(self) -> list[Route]:
@@ -243,7 +259,12 @@ async def run_tool(
 
     `agent` says who is asking (e.g. "billing.refund_desk"). It comes from our code, never
     from the model, so a model can't claim to be someone else. `policy` has no default on
-    purpose: a call that skips it doesn't type-check."""
+    purpose: a call that skips it doesn't type-check.
+
+    When the policy says a person must agree, policy.ask_person() may pause the whole run
+    (Step 6.2). LangGraph then runs this function again from the top on resume, so all of
+    it up to that call must be safe to repeat: it only reads, and the approval it opens is
+    found again rather than added twice."""
     tool = tools.get(request.name)
     if tool is None:
         result: dict[str, Any] = {
@@ -263,8 +284,39 @@ async def run_tool(
         logger.exception("The policy failed on %s by %s", tool.name, agent)
         verdict = PolicyResult(PolicyDecision.DENY, "policy_failed", "This couldn't be checked.")
 
-    if verdict.decision != PolicyDecision.ALLOW:
-        result, ok, status = _refusal(verdict), False, ToolCallStatus.REJECTED
+    person: ApprovalDecision | None = None
+    if verdict.decision == PolicyDecision.NEEDS_APPROVAL:
+        try:
+            person = await policy.ask_person(
+                ApprovalRequest(
+                    agent=agent,
+                    tool=tool.name,
+                    call_id=request.call_id,
+                    arguments=args.model_dump(mode="json"),
+                    rule=verdict.rule,
+                    reason=verdict.reason,
+                )
+            )
+        except GraphBubbleUp:  # the pause itself: LangGraph stops the run here
+            raise
+        except Exception:  # fail closed: no way to ask a person means no action
+            logger.exception("Couldn't ask for approval of %s by %s", tool.name, agent)
+            verdict = PolicyResult(
+                PolicyDecision.DENY, "approval_failed", "This couldn't be sent for approval."
+            )
+        if person is not None and person.action == "edit" and person.arguments is not None:
+            try:
+                args = tool.args_model.model_validate(person.arguments)
+            except ValueError:  # the api checks edits, so this is a bug: don't run it
+                logger.exception("Edited arguments for %s don't fit the tool", tool.name)
+                person = person.model_copy(update={"action": "reject", "note": ""})
+
+    runs = verdict.decision == PolicyDecision.ALLOW or (
+        person is not None and person.action != "reject"
+    )
+    if not runs:
+        refusal = _rejection(person) if person is not None else _refusal(verdict)
+        result, ok, status = refusal, False, ToolCallStatus.REJECTED
     else:
         try:
             result, ok = await tool.run(args), True
@@ -288,9 +340,12 @@ async def run_tool(
             result=result,
             started_at=started,
             finished_at=datetime.now(UTC),
+            approval_id=person.approval_id if person else None,
         )
     )
-    return _tool_run(request, result, ok=ok, verdict=verdict)
+    run = _tool_run(request, result, ok=ok, verdict=verdict)
+    run.approval = person.action if person else ""
+    return run
 
 
 def _refusal(verdict: PolicyResult) -> dict[str, Any]:
@@ -306,6 +361,17 @@ def _refusal(verdict: PolicyResult) -> dict[str, Any]:
     return {
         "error": "policy_denied",
         "message": f"{verdict.reason} Don't try again; explain this to the customer.",
+    }
+
+
+def _rejection(person: ApprovalDecision) -> dict[str, Any]:
+    """What the model reads when a person said no. Their note is meant for the customer
+    (the dashboard says so), so it is passed on."""
+    why = f" Their reason: {person.note}" if person.note else ""
+    return {
+        "error": "rejected_by_staff",
+        "message": f"A colleague reviewed this request and didn't approve it.{why} Nothing "
+        "has been done. Explain this to the customer politely; don't try again.",
     }
 
 
