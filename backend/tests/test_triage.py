@@ -22,12 +22,14 @@ from support_agent.agents.routed_agent import (
 )
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import (
-    CATEGORY_ROUTES,
     Category,
+    Department,
     OpenAITriageModel,
+    Plan,
+    Request,
     Triage,
     TriageTurn,
-    route,
+    plan,
 )
 from support_agent.config import Settings, settings
 from tests.fake_store import TODAY, fake_tools
@@ -39,9 +41,11 @@ pytestmark = pytest.mark.anyio
 THRESHOLD = 0.7
 
 
-def form(category: Category, confidence: float = 0.9, **extra: Any) -> Triage:
+def form(*categories: Category, confidence: float = 0.9, **extra: Any) -> Triage:
+    """A triage form with one request per category, each with a made-up part."""
+    requests = [Request(category=c, part=f"{c} part {i}") for i, c in enumerate(categories, 1)]
     fields = {"urgency": "normal", "mood": "calm", "reason": "because"} | extra
-    return Triage(category=category, confidence=confidence, **fields)
+    return Triage(requests=requests, confidence=confidence, **fields)
 
 
 class FakeTriage:
@@ -81,43 +85,68 @@ async def routed(
     )
 
 
-# --- route(): the decision on its own ------------------------------------------------
+# --- plan(): the decision on its own -------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("category", "confidence", "expected"),
+    ("categories", "confidence", "routes"),
     [
-        ("orders", 0.9, "orders"),
-        ("billing", 0.9, "billing"),
-        ("other", 0.99, "escalation"),  # sure it's neither: still a person
-        ("orders", 0.69, "escalation"),  # just below the threshold
-        ("billing", 0.7, "billing"),  # exactly at it: routed
-        ("orders", 0.0, "escalation"),
+        (["orders"], 0.9, ["orders"]),
+        (["billing"], 0.9, ["billing"]),
+        (["other"], 0.99, ["escalation"]),  # sure it's neither: still a person
+        (["orders"], 0.69, ["escalation"]),  # just below the threshold
+        (["billing"], 0.7, ["billing"]),  # exactly at it: routed
+        (["billing", "orders"], 0.9, ["billing", "orders"]),  # in the order asked
+        (["orders", "other"], 0.9, ["orders"]),  # the other part is unhandled
+        (["other", "other"], 0.9, ["escalation"]),
+        (["billing", "orders"], 0.5, ["escalation"]),  # unsure of the split: a person
     ],
 )
-def test_route(category: Category, confidence: float, expected: str) -> None:
-    assert route(form(category, confidence), THRESHOLD) == expected
+def test_plan_routes(categories: list[Category], confidence: float, routes: list[str]) -> None:
+    assert plan(form(*categories, confidence=confidence), THRESHOLD).routes == routes
 
 
-def test_a_failed_triage_routes_to_escalation() -> None:
-    assert route(None, THRESHOLD) == "escalation"
+def test_parts_for_the_same_department_are_grouped() -> None:
+    result = plan(form("billing", "other", "billing"), THRESHOLD)
+    assert result == Plan(
+        escalate=False,
+        departments={"billing": ["billing part 1", "billing part 3"]},
+        unhandled=["other part 2"],
+    )
 
 
-def test_every_category_has_a_route() -> None:
-    assert set(CATEGORY_ROUTES) == set(get_args(Category))
+def test_a_failed_triage_escalates() -> None:
+    assert plan(None, THRESHOLD) == Plan(escalate=True)
+
+
+def test_every_category_but_other_is_a_department() -> None:
+    assert set(get_args(Department)) == set(get_args(Category)) - {"other"}
 
 
 def test_every_department_has_a_setup() -> None:
-    routes_to_departments = {r for r in CATEGORY_ROUTES.values() if r != "escalation"}
-    assert routes_to_departments == set(DEPARTMENTS)
+    assert set(DEPARTMENTS) == set(get_args(Department))
 
 
 # --- The form itself --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [{"confidence": 1.5}, {"confidence": -0.1}, {"mood": "happy"}])
+ONE_REQUEST = [{"category": "orders", "part": "Where is ORD-10002?"}]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"confidence": 1.5},
+        {"confidence": -0.1},
+        {"mood": "happy"},
+        {"requests": []},
+        {"requests": ONE_REQUEST * 4},
+        {"requests": [{"category": "warranty", "part": "x"}]},
+    ],
+    ids=["confidence_high", "confidence_low", "mood", "no_requests", "four_requests", "category"],
+)
 def test_the_form_rejects_values_outside_the_schema(bad: dict[str, Any]) -> None:
-    good: dict[str, Any] = {"category": "orders", "urgency": "normal", "mood": "calm"}
+    good: dict[str, Any] = {"requests": ONE_REQUEST, "urgency": "normal", "mood": "calm"}
     fields = good | {"confidence": 0.9, "reason": "because"} | bad
     with pytest.raises(ValidationError):
         Triage.model_validate(fields)
@@ -128,6 +157,10 @@ def test_the_schema_tells_the_model_what_each_field_means() -> None:
     assert all(field.get("description") for field in schema["properties"].values())
     assert schema["properties"]["confidence"]["minimum"] == 0
     assert schema["properties"]["confidence"]["maximum"] == 1
+    assert (
+        schema["properties"]["requests"]["minItems"],
+        schema["properties"]["requests"]["maxItems"],
+    ) == (1, 3)
 
 
 # --- The whole graph ------------------------------------------------------------------
@@ -138,7 +171,11 @@ async def test_an_orders_question_reaches_the_orders_manager() -> None:
     manager = ScriptedManager(reply(OrdersDecision, "Tomorrow."))
     result = await routed("Where is ORD-10002?", triage, ScriptedModel(), manager)
 
-    assert (result.answer, result.stop_reason, result.route) == ("Tomorrow.", "answered", "orders")
+    assert (result.answer, result.stop_reason, result.routes) == (
+        "Tomorrow.",
+        "answered",
+        ["orders"],
+    )
     assert triage.messages == ["Where is ORD-10002?"]
     assert manager.calls[0]["form"] is OrdersDecision
     assert "Orders team" in manager.calls[0]["instructions"]
@@ -149,7 +186,7 @@ async def test_a_billing_question_reaches_the_billing_manager() -> None:
     result = await routed(
         "I was charged twice", FakeTriage(turn(form("billing"))), ScriptedModel(), manager
     )
-    assert result.route == "billing"
+    assert result.routes == ["billing"]
     assert manager.calls[0]["form"] is BillingDecision
     assert "Billing team" in manager.calls[0]["instructions"]
 
@@ -166,10 +203,10 @@ async def test_unclear_messages_go_to_a_person_without_calling_a_department(
     manager = ScriptedManager()
     result = await routed("hmm, something's off", FakeTriage(triage_turn), model, manager)
 
-    assert (result.answer, result.stop_reason, result.route) == (
+    assert (result.answer, result.stop_reason, result.routes) == (
         HANDOVER_REPLY,
         "escalated",
-        "escalation",
+        ["escalation"],
     )
     assert (model.calls, manager.calls) == ([], [])
     assert result.triage == triage_turn
@@ -178,7 +215,7 @@ async def test_unclear_messages_go_to_a_person_without_calling_a_department(
 async def test_a_crashing_triage_escalates_and_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.ERROR):
         result = await routed("Hi", FakeTriage(TimeoutError("slow")), ScriptedModel(answer("x")))
-    assert (result.stop_reason, result.route) == ("escalated", "escalation")
+    assert (result.stop_reason, result.routes) == ("escalated", ["escalation"])
     assert result.triage == TriageTurn(None, error="TimeoutError")
     assert "Triage failed" in caplog.text
 
@@ -196,9 +233,10 @@ def test_diagram_branches_to_three_nodes() -> None:
     # edges go to their own start and come from their own end.
     assert "triage -.-> escalation;" in diagram
     assert "escalation --> __end__;" in diagram
+    assert "merge --> __end__;" in diagram
     for department in ("orders", "billing"):
         assert f"triage -.-> {department}\\3a__start__;" in diagram
-        assert f"{department}\\3a__end__ --> __end__;" in diagram
+        assert f"{department}\\3a__end__ --> merge;" in diagram  # fan-in
 
 
 async def test_the_drawing_triage_is_never_meant_to_run() -> None:
@@ -254,14 +292,15 @@ def test_engine_defaults_to_triage() -> None:
 
 
 async def test_command_prints_the_triage_line() -> None:
-    triage = FakeTriage(turn(form("billing", 0.86, urgency="high", mood="angry")))
+    triage = FakeTriage(turn(form("billing", confidence=0.86, urgency="high", mood="angry")))
     manager = ScriptedManager(reply(BillingDecision, "Sorry!"))  # 30 in / 10 out
     out = io.StringIO()
     args = ask_cli.parse_args(["I was charged twice!"])
     await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, triage, manager)
     text = out.getvalue()
     assert "── triage (50 in / 5 out tokens)" in text
-    assert "triage: billing · high · angry · 0.86 → billing" in text
+    assert "triage: high · angry · 0.86 → billing" in text
+    assert "   · billing: billing part 1" in text
     assert "reason: because" in text
     assert "stop reason: answered · 2 model calls · 80 in / 15 out tokens" in text
 
@@ -288,17 +327,22 @@ def test_show_graph_draws_triage_by_default(capsys: pytest.CaptureFixture[str]) 
 
 # --- The real thing ---------------------------------------------------------------------
 
-# Clear messages must land in their department; vague ones must reach a person (either
-# as "other" or with low confidence).
+# Clear messages must land in their departments, in the order asked; vague ones must
+# reach a person (either as "other" or with low confidence).
 SAMPLES = [
-    ("Where is my order ORD-10002? It was supposed to come yesterday.", "orders"),
-    ("Can I still cancel ORD-10005 before it ships?", "orders"),
-    ("I got the wrong colour of the kurta I ordered", "orders"),
-    ("I was charged twice for my last order!!", "billing"),
-    ("When will my refund for ORD-10009 reach my bank?", "billing"),
-    ("I want to return the headphones, how do I get my money back?", "billing"),
-    ("hmm, something's off", "escalation"),
-    ("Do you sell gift cards for my cousin's wedding?", "escalation"),
+    ("Where is my order ORD-10002? It was supposed to come yesterday.", ["orders"]),
+    ("Can I still cancel ORD-10005 before it ships?", ["orders"]),
+    ("I got the wrong colour of the kurta I ordered", ["orders"]),
+    ("I was charged twice for my last order!!", ["billing"]),
+    ("When will my refund for ORD-10009 reach my bank?", ["billing"]),
+    ("I want to return the headphones, how do I get my money back?", ["billing"]),
+    ("hmm, something's off", ["escalation"]),
+    ("Do you sell gift cards for my cousin's wedding?", ["escalation"]),
+    (
+        "I want a refund for ORD-10007, and can you change the delivery address on ORD-10005?",
+        ["billing", "orders"],
+    ),
+    ("Where is ORD-10002, and has my refund for ORD-10009 been sent?", ["orders", "billing"]),
 ]
 
 
@@ -308,7 +352,7 @@ async def test_live_triage_routes_sample_messages(openai_client: AsyncOpenAI) ->
     got = {}
     for message, _ in SAMPLES:
         result = await model.classify(message)
-        got[message] = (route(result.triage, settings.triage_min_confidence), result.triage)
+        got[message] = (plan(result.triage, settings.triage_min_confidence).routes, result.triage)
     wrong = {
         m: g for (m, expected), g in zip(SAMPLES, got.values(), strict=True) if g[0] != expected
     }
@@ -332,6 +376,6 @@ async def test_live_routed_agent_answers_from_the_real_store(
         max_delegations=settings.manager_max_delegations,
         min_confidence=settings.triage_min_confidence,
     )
-    assert (result.route, result.stop_reason) == ("orders", "answered")
-    calls = [r for s in result.steps for r in s.tool_runs]
+    assert (result.routes, result.stop_reason) == (["orders"], "answered")
+    calls = [r for s in result.departments[0].result.steps for r in s.tool_runs]
     assert any(r.name == "track_shipment" and r.ok for r in calls)

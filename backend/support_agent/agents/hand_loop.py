@@ -26,7 +26,7 @@ from openai import AsyncOpenAI
 
 from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
-from support_agent.agents.triage import Route, TriageTurn
+from support_agent.agents.triage import Department, Plan, Route, TriageTurn
 
 logger = logging.getLogger(__name__)
 
@@ -150,25 +150,46 @@ class AgentResult:
     steps: list[Step] = field(default_factory=list)
     # Set only when the message went through triage first (Step 4.1).
     triage: TriageTurn | None = None
-    route: Route | None = None
+    plan: Plan | None = None
     # A department manager's decisions, in order (Step 4.2).
     manager_turns: list[ManagerTurn] = field(default_factory=list)
+    # Each department's own result, in the order triage listed them (Step 4.3).
+    departments: list["DepartmentResult"] = field(default_factory=list)
+    seconds: float = 0.0  # wall-clock time, measured only for triaged messages
+
+    @property
+    def routes(self) -> list[Route]:
+        return self.plan.routes if self.plan else []
 
     @property
     def model_calls(self) -> int:
-        return len(self.steps) + len(self.manager_turns) + (1 if self.triage else 0)
+        own = len(self.steps) + len(self.manager_turns) + (1 if self.triage else 0)
+        return own + sum(d.result.model_calls for d in self.departments)
 
     @property
     def input_tokens(self) -> int:
         triage = self.triage.input_tokens if self.triage else 0
         managers = sum(t.input_tokens for t in self.manager_turns)
-        return triage + managers + sum(s.input_tokens for s in self.steps)
+        departments = sum(d.result.input_tokens for d in self.departments)
+        return triage + managers + departments + sum(s.input_tokens for s in self.steps)
 
     @property
     def output_tokens(self) -> int:
         triage = self.triage.output_tokens if self.triage else 0
         managers = sum(t.output_tokens for t in self.manager_turns)
-        return triage + managers + sum(s.output_tokens for s in self.steps)
+        departments = sum(d.result.output_tokens for d in self.departments)
+        return triage + managers + departments + sum(s.output_tokens for s in self.steps)
+
+
+@dataclass
+class DepartmentResult:
+    """One department's branch (Step 4.3): the parts it handled, its result and how long
+    it took. Branches run at the same time, so their times overlap."""
+
+    name: Department
+    parts: list[str]
+    result: AgentResult
+    seconds: float
 
 
 # --- Running tools ----------------------------------------------------------------------

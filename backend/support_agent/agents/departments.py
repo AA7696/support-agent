@@ -9,14 +9,19 @@ things up. Each department is its own compiled graph, used as one node by the tr
   It sees only the manager's task, not the customer's message, and reports back.
 - The manager holds no tools. It fills in a form (manager.py): delegate, or reply. Its
   reply is the department's answer, so the customer hears one voice.
-- State: `question` and `result` are shared with the triage graph, so LangGraph copies
-  them in and out. The rest (reports, the current decision, the trace so far, the count of
-  delegations) is private: the triage graph never sees it.
+- State: the triage graph starts a department with `Send`, whose payload is the input:
+  the customer's `message`, the `parts` this department handles and when it `started`.
+  The only key shared with the triage graph is `department_results`, which has a list
+  reducer, so two departments finishing at the same time both add their result (Step
+  4.3). A plain shared key, even `question`, would be written by both branches at once
+  and LangGraph would refuse. The rest (reports, the current decision, the trace so far,
+  the count of delegations) is private: the triage graph never sees it.
 """
 
 import dataclasses
 import logging
 import operator
+import time
 from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Any, NotRequired, TypedDict
@@ -25,7 +30,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from support_agent.agents.graph_agent import run_agent_graph
-from support_agent.agents.hand_loop import HANDOVER_REPLY, AgentResult, Model, Step, StopReason
+from support_agent.agents.hand_loop import (
+    HANDOVER_REPLY,
+    AgentResult,
+    DepartmentResult,
+    Model,
+    Step,
+    StopReason,
+)
 from support_agent.agents.manager import (
     BillingDecision,
     ManagerDecision,
@@ -151,10 +163,19 @@ class Report:
     text: str
 
 
-def manager_messages(question: str, reports: list[Report]) -> list[dict[str, Any]]:
-    """What the manager reads: the customer's message, then each report. Reports come
-    from our own workers, so they go in as developer messages, apart from the customer."""
-    messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+def manager_messages(message: str, parts: list[str], reports: list[Report]) -> list[dict[str, Any]]:
+    """What the manager reads: the customer's whole message, which parts of it are this
+    team's, then each report. The parts and reports come from our own system, so they go
+    in as developer messages, apart from the customer's words."""
+    handles = "\n".join(f"- {part}" for part in parts)
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": message},
+        {
+            "role": "developer",
+            "content": f"Your team handles only this part of the message:\n{handles}\n"
+            "Other teams answer the rest; don't mention it.",
+        },
+    ]
     for r in reports:
         content = f"Report from the {r.worker} worker.\nTask: {r.task}\n\n{r.text}"
         messages.append({"role": "developer", "content": content})
@@ -162,10 +183,14 @@ def manager_messages(question: str, reports: list[Report]) -> list[dict[str, Any
 
 
 class DepartmentState(TypedDict):
-    question: str  # shared with the triage graph
-    result: AgentResult | None  # shared: the department's answer, set when it ends
-    # Private to the department. NotRequired: the triage graph doesn't send them, so they
-    # are missing until a node writes them (lists with a reducer start out empty).
+    # The input, from the triage graph's Send.
+    message: str  # the customer's whole message
+    parts: list[str]  # what this department handles
+    started: float  # time.perf_counter() when the branch was sent
+    # Shared with the triage graph; holds this department's one result once it ends.
+    department_results: Annotated[list[DepartmentResult], operator.add]
+    # Private to the department. NotRequired: the Send doesn't include them, so they are
+    # missing until a node writes them (lists with a reducer start out empty).
     reports: Annotated[list[Report], operator.add]
     steps: Annotated[list[Step], operator.add]
     manager_turns: Annotated[list[ManagerTurn], operator.add]
@@ -191,7 +216,7 @@ def build_department(
         try:
             turn = await manager_model.decide(
                 instructions=instructions,
-                messages=manager_messages(state["question"], state["reports"]),
+                messages=manager_messages(state["message"], state["parts"], state["reports"]),
                 form=setup.form,
             )
         except Exception as exc:  # outage, or a form that fails its validator
@@ -203,7 +228,9 @@ def build_department(
 
         def finish(answer: str, stop_reason: StopReason) -> dict[str, Any]:
             result = AgentResult(answer, stop_reason, state["steps"], manager_turns=turns)
-            return update | {"result": result}
+            seconds = time.perf_counter() - state["started"]
+            done = DepartmentResult(name, state["parts"], result, seconds)
+            return update | {"department_results": [done]}
 
         decision = turn.decision
         if decision is None:
@@ -245,7 +272,7 @@ def build_department(
 
     def next_node(state: DepartmentState) -> str:
         """After the manager: END once it set a result, else the worker it chose."""
-        if state["result"] is not None:
+        if state["department_results"]:
             return END
         decision = state.get("decision")
         assert decision is not None and decision.worker is not None

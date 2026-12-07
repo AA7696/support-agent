@@ -334,13 +334,31 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Alternatives:** agents as tools (the manager a tool-calling agent, each worker a tool; least code, but workers hide inside tool calls); fixed routing (one worker answers the customer; cheapest, can't combine reports); handoffs or a swarm (`Command(graph=Command.PARENT)`; hard to cap and trace); the `langgraph-supervisor` package (hides the mechanics); a wrapper node calling `department.ainvoke()` (needed when shapes share no keys); a three-tool refunds worker (breaks D-002); the delivery date inside `lookup_order` (a second store call in a shared tool).
 - **Found while building:** live, a refund question took 8 model calls and about 10,000 tokens, roughly 2.5 times Step 4.1's single department agent; Phase 8 decides whether the split pays. The manager delegated refunds and payments one after the other although they're independent (Step 4.3). Without `xray`, the diagram draws a department as one box. Manager forms and reports in the state must be serialisable for Phase 5.2.
 
+## D-033 Parallel branches and merging
+- **Status:** Accepted, 2026-12-07 (built in Step 4.3). Settles O-4: a message is split into requests handled in parallel.
+- **Decision:**
+  - **Triage form:** `requests`, 1 to 3 items of `category` + `part` (a one-sentence restatement), in the order asked; one overall `urgency`, `mood`, `confidence`, `reason`. The category description says to judge each request by what the customer wants for it, not by whether an order is mentioned, and that billing is anything about money, refunds for an order included.
+  - **Plan:** pure `plan(triage, min_confidence)` returns a `Plan`: `escalate`, `departments` (department → its parts, in order of first mention, parts for one department grouped) and `unhandled` (`other` parts). A failed triage, low confidence or no department at all escalates the whole message.
+  - **Fan-out:** the edge after triage returns `"escalation"` or one `Send(department, {"message", "parts", "started"})` per department. Branches sent together run concurrently.
+  - **State:** the department's only shared key is `department_results` (list reducer, `operator.add`), holding `DepartmentResult(name, parts, result, seconds)`. Its input keys are named `message`/`parts`/`started`, not the parent's `question`. The manager reads a developer note "Your team handles only this part of the message: …".
+  - **Fan-in and merge:** both departments have an edge to `merge`. One department and no unhandled part: its reply passes through, no call. Otherwise one `Model.respond` call with no tools and merge instructions (keep every fact, add none, one greeting, mention unhandled parts). A failed or empty merge falls back to the replies joined in order. The first department stop reason other than `answered` becomes the overall one.
+  - **Result and trace:** `AgentResult.plan` replaces `route` (`routes` is derived); `departments` holds each branch; `seconds` is wall-clock time; counts and tokens include the departments. The command prints one block per department with its time, the merge step, and `in parallel: … · total …`.
+- **Why:**
+  - **`Send`, not static edges:** most messages involve one department; the number of branches depends on the message.
+  - **List reducer and distinct input keys:** two branches finishing in the same step can't both write a plain key; LangGraph raises `InvalidUpdateError`, even when both write the same `question` back.
+  - **Whole message plus its parts:** a department keeps the customer's context and tone but answers only its share.
+  - **Merge call only when needed:** one voice for the customer; no cost for the common single-department message.
+  - **Sharper category wording (measured live):** with the 4.1 wording, the refund part of "refund ORD-10007 and change the address on ORD-10005" went to orders 3 times in 10, and Orders answered it with a misleading total. With the new wording: 29 in 30 correct, and the 10 live samples 10/10.
+- **Alternatives:** static fan-out to both departments (wasteful); departments one after another (only when one needs the other's result); concatenated replies (no call, but two greetings and repeats); `asyncio.gather` inside one node (invisible to LangGraph's trace, checkpoints and interrupts); only the part, or only the whole message, to a department; worked examples in the triage prompt (deferred to Phase 8's test set); parallel delegations inside a department (deferred).
+- **Found while building:** live, the two-part message ran Billing (43 s) and Orders (31 s) side by side and finished in 56 s including triage and merge, against roughly 85 s one after another; it took 13 to 14 model calls and about 21,000 tokens. Results come back in `Send` order, not finishing order, so the trace is the same every run. Test fakes that play back turns in call order break with parallel branches; the new tests pick a script by who is asking.
+
 ---
 
 ## Open questions
 - **O-1 Tracing:** only your own trace tables, or Langfuse Cloud as well? (Self-hosting Langfuse is too heavy.)
 - ~~O-2 Python dependency tool~~: decided, see D-017.
 - **O-3 Approval path:** the dashboard approves through `api`, which resumes the run. This was drawn in the diagram but not confirmed.
-- **O-4 Routing:** one specialist per request, or splitting a message into parallel requests (recommended for version 1), or agents handing off to each other.
+- ~~O-4 Routing~~: decided, see D-033.
 - **O-5 Customer identity:** logged-in customers, or guest chat checked by order number plus email.
 - ~~O-7 Multi-tenancy~~: decided, see D-018.
 - **O-6 Dashboard:** escalation queue, AI-drafted replies, how much of the trace to show, store page, notifications. Decide in Phase 7.

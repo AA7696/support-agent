@@ -87,14 +87,14 @@ def print_triage(result: AgentResult, out: TextIO) -> None:
         f"\n── triage ({turn.input_tokens} in / {turn.output_tokens} out tokens)",
         file=out,
     )
+    routes = ", ".join(result.routes)
     if turn.triage is None:
-        print(f"   failed ({turn.error}) → {result.route}", file=out)
+        print(f"   failed ({turn.error}) → {routes}", file=out)
         return
     t = turn.triage
-    print(
-        f"   triage: {t.category} · {t.urgency} · {t.mood} · {t.confidence:.2f} → {result.route}",
-        file=out,
-    )
+    print(f"   triage: {t.urgency} · {t.mood} · {t.confidence:.2f} → {routes}", file=out)
+    for request in t.requests:
+        print(f"   · {request.category}: {short(request.part)}", file=out)
     print(f"   reason: {short(t.reason)}", file=out)
 
 
@@ -124,14 +124,15 @@ def print_step(step: Step, out: TextIO) -> None:
         mark = "✓" if run.ok else "✗"
         print(f"   {mark} {run.name}({run.arguments})", file=out)
         print(f"     → {short(run.output)}", file=out)
-    if not step.tool_runs:
+    if step.agent == "merge":
+        print("   merges the departments' replies into one", file=out)
+    elif not step.tool_runs:
         ending = "reports to its manager" if step.agent else "replies"
         print(f"   {ending} (no tool calls, so the loop stops)", file=out)
 
 
-def print_trace(result: AgentResult, out: TextIO) -> None:
-    print_triage(result, out)
-    # Manager decisions and agent steps, in the order they happened.
+def print_agents(result: AgentResult, out: TextIO) -> None:
+    """Manager decisions and agent steps, in the order they happened."""
     turns = iter(result.manager_turns)
     turn = next(turns, None)
     for index, step in enumerate(result.steps):
@@ -142,10 +143,23 @@ def print_trace(result: AgentResult, out: TextIO) -> None:
     while turn is not None:
         print_manager_turn(turn, out)
         turn = next(turns, None)
+
+
+def print_trace(result: AgentResult, out: TextIO) -> None:
+    print_triage(result, out)
+    # One block per department, in the order triage listed them (they ran in parallel).
+    for d in result.departments:
+        print(f"\n══ {d.name} ({d.seconds:.1f}s) · handles: {short('; '.join(d.parts))}", file=out)
+        print_agents(d.result, out)
+    print_agents(result, out)  # the merge step, or a single agent's steps
+    if len(result.departments) > 1:
+        times = " · ".join(f"{d.name} {d.seconds:.1f}s" for d in result.departments)
+        print(f"\n══ in parallel: {times} · total {result.seconds:.1f}s", file=out)
+    took = f" · {result.seconds:.1f}s" if result.seconds else ""
     print(
         f"\n══ stop reason: {result.stop_reason} · "
         f"{result.model_calls} model call{'' if result.model_calls == 1 else 's'} · "
-        f"{result.input_tokens} in / {result.output_tokens} out tokens\n",
+        f"{result.input_tokens} in / {result.output_tokens} out tokens{took}\n",
         file=out,
     )
     print(result.answer, file=out)

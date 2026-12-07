@@ -30,7 +30,7 @@ environment variables or the repo's `.env` (see `.env.example`).
 | `support_agent/db/models.py` | tenants, users, customers, conversations, messages, agent_runs, tool_calls |
 | `support_agent/db/tenancy.py` | The tenant filter: every query is limited to the session's tenant |
 | `support_agent/db/session.py` | Async engine; `tenant_session()` and `all_tenants_session()` |
-| `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). Departments as subgraphs: a manager (`manager.py`) delegating to workers with two tools each (`departments.py`, Step 4.2). The ask command |
+| `support_agent/agents/` | One agent, two engines: written by hand (`hand_loop.py`, Step 3.1) and as a LangGraph graph (`graph_agent.py`, Step 3.2). Tools over store-api (`store_client.py`, `store_tools.py`, `tools.py`, Step 3.3). Triage (`triage.py`) routing to Orders, Billing or escalation (`routed_agent.py`, Step 4.1). Departments as subgraphs: a manager (`manager.py`) delegating to workers with two tools each (`departments.py`, Step 4.2). Several requests in one message run their departments in parallel and are merged into one reply (`routed_agent.py`, Step 4.3). The ask command |
 | `support_agent/auth/` | Password hashing, tokens, role permissions, creating users, the CLI |
 | `support_agent/api/` | FastAPI app: health checks, `/auth`, `/conversations`, the auth dependencies, the error shape |
 | `support_agent/worker/` | Worker entry point |

@@ -676,3 +676,33 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 7. What went wrong with the first refunds worker, and why didn't the fix give it a third tool?
 8. Which two limits bound a department's work, and what happens at each?
 9. The refund question cost about 2.5 times more than in Step 4.1. What does the hierarchy buy in return, and how will you know if it's worth it?
+
+## Step 4.3: Parallel branches and merging
+
+**What was built:** a message that asks for several things is split by triage, each department involved works on its part at the same time, and one reply goes out.
+
+**Fan-out with `Send`.** A conditional edge can return a list of `Send("node", payload)` instead of one node name. Each `Send` starts a run of that node whose input is the payload, not the parent's state. Branches sent in the same step run concurrently: two 0.3 s branches finished in under 0.5 s.
+
+**Fan-in.** A node every branch has an edge to (`merge`) runs once, after all of them have finished.
+
+**Two writers, one key.** Branches that finish in the same step can't both write a plain key: LangGraph raises `InvalidUpdateError`. A key with a reducer (`Annotated[list, operator.add]`) collects every write instead. Watch out for keys a subgraph writes back without meaning to: the departments used to share `question`, and two branches returning it at once is the same error. So the department's input is now `message`/`parts`, and only `department_results` is shared.
+
+**Order is deterministic.** Results arrive in the order the branches were sent, not the order they finished, so the trace and the merged reply don't change between runs.
+
+**When parallelism helps.** Live, Billing took 43 s and Orders 31 s; together the run took 56 s instead of about 85 s. It saves waiting, not tokens: you still pay for every branch, plus the merge call. It doesn't help when one branch needs another's result.
+
+**Merging is a writing job.** Two department replies are two letters. The merge call combines them without adding facts; with one department it's skipped. If it fails, the replies go out one after another instead.
+
+**Testing parallel code.** A fake that plays back answers in call order breaks, because branches interleave differently each run. The tests pick a script by who is asking (the manager's form, the worker named in the instructions), and check timing with deliberate delays.
+
+**Splitting changes how the model labels.** With one form per message, refund questions always went to billing. With a list of requests, the model sometimes let the whole message's topic ("orders") colour each part, and sent a refund to Orders. Saying *how* to judge ("by what the customer wants for this request, not whether an order is mentioned") fixed it: from 7 in 10 to 29 in 30.
+
+### Test yourself
+1. What does a conditional edge return to start several branches, and what does each branch get as its input?
+2. Why did the department have to stop sharing `question` with the triage graph?
+3. Which node waits for all branches, and what makes it wait?
+4. In what order do the department results arrive, and why does that matter for the trace?
+5. Two departments took 43 s and 31 s. Roughly how long does the whole run take, and what else adds to it?
+6. Why is there no merge call for a single department? What happens if the merge call fails?
+7. Why did the old test fakes stop working with parallel branches, and how do the new ones avoid it?
+8. Why did splitting a message make triage mislabel a refund, and what fixed it?

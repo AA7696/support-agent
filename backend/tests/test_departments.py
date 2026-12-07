@@ -28,7 +28,7 @@ from support_agent.agents.manager import (
 from support_agent.agents.routed_agent import build_routed_graph, run_routed
 from support_agent.agents.store_tools import make_tools
 from support_agent.agents.tools import Tool
-from support_agent.agents.triage import Category, Department, Triage, TriageTurn
+from support_agent.agents.triage import Category, Department, Request, Triage, TriageTurn
 from support_agent.config import settings
 from tests.fake_store import TODAY, fake_tools
 from tests.test_hand_loop import ScriptedModel, answer, wants
@@ -78,14 +78,19 @@ async def run_department(
         max_delegations=max_delegations,
         today=TODAY,
     )
-    final = await department.ainvoke({"question": "the customer's message", "result": None})
-    result: AgentResult = final["result"]
+    payload = {"message": "the customer's message", "parts": ["its part"], "started": 0.0}
+    final = await department.ainvoke(payload)
+    [done] = final["department_results"]
+    result: AgentResult = done.result
     return result
 
 
 class FixedTriage:
     def __init__(self, category: Category):
-        form = Triage(category=category, urgency="normal", mood="calm", confidence=0.95, reason="r")
+        request = Request(category=category, part=f"the {category} part")
+        form = Triage(
+            requests=[request], urgency="normal", mood="calm", confidence=0.95, reason="r"
+        )
         self.turn = TriageTurn(form, input_tokens=50, output_tokens=5)
 
     async def classify(self, message: str) -> TriageTurn:
@@ -178,23 +183,28 @@ async def test_a_refund_request_flows_through_payments_and_refunds_workers() -> 
         today=TODAY,
     )
 
-    assert (result.route, result.stop_reason) == ("billing", "answered")
-    assert result.answer == "Yes: ₹1,199 can be refunded."
-    assert [t.agent for t in result.manager_turns] == ["billing.manager"] * 3
-    assert [t.after_steps for t in result.manager_turns] == [0, 2, 4]
-    assert [s.agent for s in result.steps] == ["billing.payments"] * 2 + ["billing.refunds"] * 2
-    assert all(run.ok for step in result.steps for run in step.tool_runs)
+    assert (result.routes, result.stop_reason) == (["billing"], "answered")
+    assert result.answer == "Yes: ₹1,199 can be refunded."  # one department: no merge
+    assert result.steps == []
+    [billing] = result.departments
+    assert (billing.name, billing.parts) == ("billing", ["the billing part"])
+    assert [t.agent for t in billing.result.manager_turns] == ["billing.manager"] * 3
+    assert [t.after_steps for t in billing.result.manager_turns] == [0, 2, 4]
+    steps = billing.result.steps
+    assert [s.agent for s in steps] == ["billing.payments"] * 2 + ["billing.refunds"] * 2
+    assert all(run.ok for step in steps for run in step.tool_runs)
     # Each worker gets only its tools and only the manager's task.
     assert offered_tools(model.calls[0]) == ["lookup_order", "get_payments"]
     assert offered_tools(model.calls[2]) == ["track_shipment", "search_policy"]
     assert model.calls[2]["history"][0]["content"] == "Does ORD-10001 qualify for a return?"
     assert "refunds worker" in model.calls[2]["instructions"]
-    # The manager's last call reads both reports, in order.
+    # The manager's last call reads the message, its part, then both reports, in order.
     last = manager.calls[2]["messages"]
     assert last[0] == {"role": "user", "content": "Can I get my money back for ORD-10001?"}
-    assert [m["role"] for m in last[1:]] == ["developer", "developer"]
-    assert "₹1,199 still refundable" in last[1]["content"]
-    assert "30-day returns window" in last[2]["content"]
+    assert [m["role"] for m in last[1:]] == ["developer"] * 3
+    assert "handles only this part of the message:\n- the billing part" in last[1]["content"]
+    assert "₹1,199 still refundable" in last[2]["content"]
+    assert "30-day returns window" in last[3]["content"]
     assert manager.calls[0]["form"] is BillingDecision
 
 
@@ -219,7 +229,7 @@ async def test_reports_from_two_workers_reach_the_manager_in_order() -> None:
     model = ScriptedModel(answer("Arrives tomorrow."), answer("Shipped, so no cancelling."))
     result = await run_department("orders", manager, model)
 
-    reports = manager.calls[2]["messages"][1:]
+    reports = manager.calls[2]["messages"][2:]
     assert [
         "tracking worker" in reports[0]["content"],
         "order_help worker" in reports[1]["content"],
@@ -267,7 +277,7 @@ async def test_a_worker_that_cannot_finish_says_so_in_its_report() -> None:
         wants(("lookup_order", {"order_number": "ORD-10002"})), repeat_last=True
     )
     await run_department("orders", manager, looping)
-    report = manager.calls[1]["messages"][1]["content"]
+    report = manager.calls[1]["messages"][2]["content"]
     assert "couldn't finish: step_limit" in report
 
 
@@ -282,8 +292,11 @@ async def test_private_department_state_stays_inside_the_subgraph() -> None:
         today=TODAY,
         min_confidence=0.7,
     )
-    final = await graph.ainvoke({"question": "Hi", "triage": None, "route": None, "result": None})
-    assert set(final) == {"question", "triage", "route", "result"}  # no reports, no decision
+    initial: dict[str, Any] = {"question": "Hi", "triage": None, "plan": None}
+    initial["department_results"] = []
+    final = await graph.ainvoke(initial | {"result": None})
+    # Only the triage graph's own keys: no reports, decision, message or parts.
+    assert set(final) == {"question", "triage", "plan", "department_results", "result"}
     assert final["result"].answer == "Hi!"
 
 
@@ -416,7 +429,8 @@ async def test_live_refund_question_reaches_the_refunds_worker(
         max_delegations=settings.manager_max_delegations,
         min_confidence=settings.triage_min_confidence,
     )
-    assert (result.route, result.stop_reason) == ("billing", "answered")
-    workers = [t.decision.worker for t in result.manager_turns if t.decision]
+    assert (result.routes, result.stop_reason) == (["billing"], "answered")
+    turns = result.departments[0].result.manager_turns
+    workers = [t.decision.worker for t in turns if t.decision]
     assert "refunds" in workers
     assert "1,499" in result.answer  # what ORD-10007 can still be refunded, from the store
