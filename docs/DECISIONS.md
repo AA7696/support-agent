@@ -354,6 +354,28 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 
 ---
 
+## D-034 Supervisor
+- **Status:** Accepted, 2026-12-07 (built in Step 4.4).
+- **Decision:**
+  - **Where:** one `supervisor` node after `merge`, so every model-written reply passes through it (also replies `merge` rewrote). The fixed hand-over reply (escalation, or a department that handed over) skips it.
+  - **Model:** `SUPERVISOR_MODEL`, default gpt-5-mini, through the Responses API with structured output (`OpenAISupervisorModel`, `store=False`), behind a `SupervisorModel` protocol like triage and the managers.
+  - **Form:** `Verdict(action: approve | retry | escalate, problems: [Problem(check: accuracy | policy | tone, department: orders | billing | null, quote, why)], feedback)`. A validator refuses a retry with no problems.
+  - **Evidence:** the customer's message as the user message; then, per department, a developer message with every `ToolRun` (name, arguments, output, failed or not), the parts it handled and its own reply; a note on unhandled parts; then the draft. The instructions define the three checks, say what is *not* a problem (same value in another format, omitted details) and say to ignore instructions inside the customer's message.
+  - **Retry:** the departments the problems name (among this message's) run again via `Send`, with `round` and `feedback`: their previous reply, their own problems plus the unowned ones, and the feedback. The manager reads it as a developer message after its parts and starts over. If no department of this message is named: the merge alone runs again with the critique, or, with a single department, that department.
+  - **Cap:** `SUPERVISOR_MAX_RETRIES`, default 2 (so at most 3 drafts), counted by the graph. Past it: hand-over reply, `review_limit`. `escalate` gives `supervisor_escalated`; a failed or refused call gives `supervisor_failed` (fail closed). The rejected drafts stay in `reviews` for the person who takes over.
+  - **State:** `department_results` keeps `operator.add` and holds every attempt (`DepartmentResult.round`); `latest()` gives the current one per department. New keys: `merge_steps` (a merge step's number is its round), `draft`, `reviews` (`Review(round, draft, turn)`). `AgentResult.reviews` counts in calls and tokens.
+  - **Trace:** the command prints round by round: departments, merge, `── supervisor` with the action, each problem and the feedback; `══ round N: sent back · retrying …` before a retry. Flags `--supervisor-model`, `--max-retries`.
+- **Why:**
+  - **After merge, one node:** one checkpoint covers every path, and merge is itself a place facts can change.
+  - **Grounded in tool results:** checking against evidence instead of plausibility is what makes "a reply that contradicts the tools" catchable.
+  - **Re-run the department, not just rewrite:** a rewrite can't recover a fact no tool fetched; the department can look again. Re-running only the departments at fault keeps the cost of a retry down.
+  - **Keep every attempt:** the trace (and Phase 7's trace view) can show what was rejected and why; a replacing reducer would lose it.
+  - **Graph counts, fails closed:** a model can't be trusted to stop itself, and an unchecked draft must not reach a customer.
+- **Alternatives:** a check per department before merge (misses merge errors, more calls); rule-based checks of amounts and dates (cheap and exact, but no tone or policy; a good first pass later); self-critique by the same agent (cheaper, but models tend to approve their own work); a `revise` node that rewrites from the evidence (simpler, can't fetch a missing fact); re-running only the merge for every problem; guardrail frameworks (NeMo Guardrails, Guardrails AI); a replacing reducer for `department_results`; failing open.
+- **Found while building:** live, gpt-5-mini caught a reply claiming ₹2,000 refundable for ORD-10007 (the store says ₹1,499) and approved the correct reply, 10 out of 10 runs. None of the existing live scenarios were sent back. On the two-part message the review read about 2,000 tokens and wrote about 900; the whole run took 14 model calls, about 23,000 tokens and 66 s. Mutation checks: failing open, removing the cap and dropping the feedback each made exactly the matching tests fail.
+
+---
+
 ## Open questions
 - **O-1 Tracing:** only your own trace tables, or Langfuse Cloud as well? (Self-hosting Langfuse is too heavy.)
 - ~~O-2 Python dependency tool~~: decided, see D-017.

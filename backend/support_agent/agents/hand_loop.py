@@ -20,13 +20,16 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openai import AsyncOpenAI
 
 from support_agent.agents.manager import ManagerTurn
 from support_agent.agents.tools import Tool, ToolFailed, ToolInputError, parse_args
 from support_agent.agents.triage import Department, Plan, Route, TriageTurn
+
+if TYPE_CHECKING:  # supervisor.py imports this module, so only for type checking
+    from support_agent.agents.supervisor import Review
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +141,18 @@ class Step:
 # "escalated": triage sent the message straight to a person (Step 4.1).
 # "delegation_limit": a manager wanted more workers than allowed; "manager_failed": the
 # manager's call failed or its form didn't make sense (Step 4.2). Both hand over.
+# The supervisor (Step 4.4) hands over with "review_limit" (still rejected after the last
+# retry), "supervisor_escalated" (it chose to) or "supervisor_failed" (its call failed).
 StopReason = Literal[
-    "answered", "step_limit", "empty_reply", "escalated", "delegation_limit", "manager_failed"
+    "answered",
+    "step_limit",
+    "empty_reply",
+    "escalated",
+    "delegation_limit",
+    "manager_failed",
+    "review_limit",
+    "supervisor_escalated",
+    "supervisor_failed",
 ]
 
 
@@ -153,8 +166,11 @@ class AgentResult:
     plan: Plan | None = None
     # A department manager's decisions, in order (Step 4.2).
     manager_turns: list[ManagerTurn] = field(default_factory=list)
-    # Each department's own result, in the order triage listed them (Step 4.3).
+    # Each department's own result, in the order triage listed them (Step 4.3); with
+    # retries, every attempt, round by round (Step 4.4).
     departments: list["DepartmentResult"] = field(default_factory=list)
+    # Each draft the supervisor checked, with its verdict (Step 4.4).
+    reviews: list["Review"] = field(default_factory=list)
     seconds: float = 0.0  # wall-clock time, measured only for triaged messages
 
     @property
@@ -164,6 +180,7 @@ class AgentResult:
     @property
     def model_calls(self) -> int:
         own = len(self.steps) + len(self.manager_turns) + (1 if self.triage else 0)
+        own += len(self.reviews)
         return own + sum(d.result.model_calls for d in self.departments)
 
     @property
@@ -171,14 +188,18 @@ class AgentResult:
         triage = self.triage.input_tokens if self.triage else 0
         managers = sum(t.input_tokens for t in self.manager_turns)
         departments = sum(d.result.input_tokens for d in self.departments)
-        return triage + managers + departments + sum(s.input_tokens for s in self.steps)
+        reviews = sum(r.turn.input_tokens for r in self.reviews)
+        steps = sum(s.input_tokens for s in self.steps)
+        return triage + managers + departments + reviews + steps
 
     @property
     def output_tokens(self) -> int:
         triage = self.triage.output_tokens if self.triage else 0
         managers = sum(t.output_tokens for t in self.manager_turns)
         departments = sum(d.result.output_tokens for d in self.departments)
-        return triage + managers + departments + sum(s.output_tokens for s in self.steps)
+        reviews = sum(r.turn.output_tokens for r in self.reviews)
+        steps = sum(s.output_tokens for s in self.steps)
+        return triage + managers + departments + reviews + steps
 
 
 @dataclass
@@ -190,6 +211,7 @@ class DepartmentResult:
     parts: list[str]
     result: AgentResult
     seconds: float
+    round: int = 1  # 2 or more: a retry after the supervisor sent its reply back (Step 4.4)
 
 
 # --- Running tools ----------------------------------------------------------------------

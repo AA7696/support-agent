@@ -33,6 +33,7 @@ from support_agent.agents.triage import (
 )
 from support_agent.config import Settings, settings
 from tests.fake_store import TODAY, fake_tools
+from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_departments import ScriptedManager, reply
 from tests.test_hand_loop import ScriptedModel, answer
 
@@ -77,9 +78,11 @@ async def routed(
         triage_model=triage,
         manager_model=manager or ScriptedManager(),
         model=model,
+        supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
         max_steps=6,
         max_delegations=3,
+        max_retries=2,
         min_confidence=THRESHOLD,
         today=TODAY,
     )
@@ -223,7 +226,8 @@ async def test_a_crashing_triage_escalates_and_is_logged(caplog: pytest.LogCaptu
 async def test_the_result_counts_the_triage_call_and_its_tokens() -> None:
     manager = ScriptedManager(reply(OrdersDecision, "Hello!"))  # 30 in / 10 out
     result = await routed("Hi", FakeTriage(turn(form("orders"))), ScriptedModel(), manager)
-    assert (result.model_calls, result.input_tokens, result.output_tokens) == (2, 80, 15)
+    # triage 50/5, manager 30/10, supervisor 40/8
+    assert (result.model_calls, result.input_tokens, result.output_tokens) == (3, 120, 23)
 
 
 def test_diagram_branches_to_three_nodes() -> None:
@@ -233,10 +237,13 @@ def test_diagram_branches_to_three_nodes() -> None:
     # edges go to their own start and come from their own end.
     assert "triage -.-> escalation;" in diagram
     assert "escalation --> __end__;" in diagram
-    assert "merge --> __end__;" in diagram
+    assert "merge --> supervisor;" in diagram  # every reply is checked
+    assert "supervisor -.-> __end__;" in diagram
+    assert "supervisor -.-> merge;" in diagram  # a retry of the merge only
     for department in ("orders", "billing"):
         assert f"triage -.-> {department}\\3a__start__;" in diagram
         assert f"{department}\\3a__end__ --> merge;" in diagram  # fan-in
+        assert f"supervisor -.-> {department}\\3a__start__;" in diagram  # a retry
 
 
 async def test_the_drawing_triage_is_never_meant_to_run() -> None:
@@ -296,27 +303,31 @@ async def test_command_prints_the_triage_line() -> None:
     manager = ScriptedManager(reply(BillingDecision, "Sorry!"))  # 30 in / 10 out
     out = io.StringIO()
     args = ask_cli.parse_args(["I was charged twice!"])
-    await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, triage, manager)
+    await ask_cli.ask(
+        args, ScriptedModel(), fake_tools(), out, triage, manager, ScriptedSupervisor()
+    )
     text = out.getvalue()
     assert "── triage (50 in / 5 out tokens)" in text
     assert "triage: high · angry · 0.86 → billing" in text
     assert "   · billing: billing part 1" in text
     assert "reason: because" in text
-    assert "stop reason: answered · 2 model calls · 80 in / 15 out tokens" in text
+    assert "stop reason: answered · 3 model calls · 120 in / 23 out tokens" in text
 
 
 async def test_command_prints_a_failed_triage() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["Hi"])
     triage = FakeTriage(turn(None, "refused"))
-    await ask_cli.ask(args, ScriptedModel(), fake_tools(), out, triage, ScriptedManager())
+    await ask_cli.ask(
+        args, ScriptedModel(), fake_tools(), out, triage, ScriptedManager(), ScriptedSupervisor()
+    )
     text = out.getvalue()
     assert "failed (refused) → escalation" in text
     assert "stop reason: escalated · 1 model call ·" in text
 
 
 async def test_the_triage_engine_needs_a_triage_model() -> None:
-    with pytest.raises(ValueError, match="needs a triage model"):
+    with pytest.raises(ValueError, match="needs triage, manager and supervisor models"):
         await ask_cli.ask(ask_cli.parse_args(["Hi"]), ScriptedModel(), fake_tools(), io.StringIO())
 
 
@@ -365,15 +376,18 @@ async def test_live_routed_agent_answers_from_the_real_store(
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
     from support_agent.agents.manager import OpenAIManagerModel
+    from support_agent.agents.supervisor import OpenAISupervisorModel
 
     result = await run_routed(
         "Where is my order ORD-10002, and when will it arrive?",
         triage_model=OpenAITriageModel(openai_client, settings.triage_model),
         manager_model=OpenAIManagerModel(openai_client, settings.openai_model),
         model=OpenAIModel(openai_client, settings.openai_model),
+        supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
+        max_retries=settings.supervisor_max_retries,
         min_confidence=settings.triage_min_confidence,
     )
     assert (result.routes, result.stop_reason) == (["orders"], "answered")

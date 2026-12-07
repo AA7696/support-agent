@@ -31,6 +31,7 @@ from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Category, Department, Request, Triage, TriageTurn
 from support_agent.config import settings
 from tests.fake_store import TODAY, fake_tools
+from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_hand_loop import ScriptedModel, answer, wants
 
 pytestmark = pytest.mark.anyio
@@ -176,9 +177,11 @@ async def test_a_refund_request_flows_through_payments_and_refunds_workers() -> 
         triage_model=FixedTriage("billing"),
         manager_model=manager,
         model=model,
+        supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
         max_steps=6,
         max_delegations=3,
+        max_retries=2,
         min_confidence=0.7,
         today=TODAY,
     )
@@ -286,9 +289,11 @@ async def test_private_department_state_stays_inside_the_subgraph() -> None:
         FixedTriage("orders"),
         ScriptedManager(reply(OrdersDecision, "Hi!")),
         ScriptedModel(),
+        ScriptedSupervisor(),
         tools=fake_tools(),
         max_steps=6,
         max_delegations=3,
+        max_retries=2,
         today=TODAY,
         min_confidence=0.7,
     )
@@ -296,7 +301,16 @@ async def test_private_department_state_stays_inside_the_subgraph() -> None:
     initial["department_results"] = []
     final = await graph.ainvoke(initial | {"result": None})
     # Only the triage graph's own keys: no reports, decision, message or parts.
-    assert set(final) == {"question", "triage", "plan", "department_results", "result"}
+    assert set(final) == {
+        "question",
+        "triage",
+        "plan",
+        "department_results",
+        "merge_steps",
+        "draft",
+        "reviews",
+        "result",
+    }
     assert final["result"].answer == "Hi!"
 
 
@@ -310,13 +324,16 @@ async def test_the_result_counts_every_call_and_token() -> None:
         triage_model=FixedTriage("orders"),  # 50 in / 5 out
         manager_model=manager,
         model=model,
+        supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
         max_steps=6,
         max_delegations=3,
+        max_retries=2,
         min_confidence=0.7,
         today=TODAY,
     )
-    assert (result.model_calls, result.input_tokens, result.output_tokens) == (4, 210, 45)
+    # + the supervisor's 40 in / 8 out
+    assert (result.model_calls, result.input_tokens, result.output_tokens) == (5, 250, 53)
 
 
 # --- The OpenAI adapter, with a fake client ---------------------------------------------
@@ -365,7 +382,9 @@ async def test_command_prints_managers_and_workers_in_order() -> None:
     model = ScriptedModel(wants(("track_shipment", {"order_number": "ORD-10001"})), answer("Yes"))
     out = io.StringIO()
     args = ask_cli.parse_args(["Refund ORD-10001?"])
-    await ask_cli.ask(args, model, fake_tools(), out, FixedTriage("billing"), manager)
+    await ask_cli.ask(
+        args, model, fake_tools(), out, FixedTriage("billing"), manager, ScriptedSupervisor()
+    )
     text = out.getvalue()
 
     lines = [
@@ -375,7 +394,8 @@ async def test_command_prints_managers_and_workers_in_order() -> None:
         "── step 2 · billing.refunds (100 in / 20 out tokens)",
         "   reports to its manager (no tool calls, so the loop stops)",
         "   replies to the customer",
-        "stop reason: answered · 5 model calls",
+        "── supervisor (40 in / 8 out tokens)",
+        "stop reason: answered · 6 model calls",
     ]
     positions = [text.index(line) for line in lines]
     assert positions == sorted(positions)
@@ -386,7 +406,13 @@ async def test_command_prints_a_failed_manager() -> None:
     out = io.StringIO()
     args = ask_cli.parse_args(["Hi"])
     await ask_cli.ask(
-        args, ScriptedModel(), fake_tools(), out, FixedTriage("orders"), ScriptedManager(None)
+        args,
+        ScriptedModel(),
+        fake_tools(),
+        out,
+        FixedTriage("orders"),
+        ScriptedManager(None),
+        ScriptedSupervisor(),
     )
     assert "failed (refused) → hand over" in out.getvalue()
 
@@ -417,6 +443,7 @@ async def test_live_refund_question_reaches_the_refunds_worker(
     live_tools: dict[str, Tool], openai_client: AsyncOpenAI
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
+    from support_agent.agents.supervisor import OpenAISupervisorModel
     from support_agent.agents.triage import OpenAITriageModel
 
     result = await run_routed(
@@ -424,9 +451,11 @@ async def test_live_refund_question_reaches_the_refunds_worker(
         triage_model=OpenAITriageModel(openai_client, settings.triage_model),
         manager_model=OpenAIManagerModel(openai_client, settings.openai_model),
         model=OpenAIModel(openai_client, settings.openai_model),
+        supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
+        max_retries=settings.supervisor_max_retries,
         min_confidence=settings.triage_min_confidence,
     )
     assert (result.routes, result.stop_reason) == (["billing"], "answered")

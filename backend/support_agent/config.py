@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     # A department manager may hand out at most this many tasks per message (Step 4.2);
     # wanting more ends in a hand-over. Each worker also has agent_max_steps.
     manager_max_delegations: int = Field(default=3, ge=1)
+    # The supervisor (Step 4.4) checks every reply against the tool results. It should be at
+    # least as capable as the agents it checks. After this many retries a reply it still
+    # rejects goes to a person; 0 means no retries.
+    supervisor_model: str = "gpt-5-mini"
+    supervisor_max_retries: int = Field(default=2, ge=0)
 
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.

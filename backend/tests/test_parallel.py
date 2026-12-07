@@ -28,6 +28,7 @@ from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Category, Request, Triage, TriageTurn
 from support_agent.config import settings
 from tests.fake_store import TODAY, fake_tools
+from tests.fake_supervisor import ScriptedSupervisor
 from tests.test_departments import ScriptedManager, delegate, reply
 from tests.test_hand_loop import ScriptedModel, answer
 
@@ -111,9 +112,11 @@ async def routed(triage: FixedTriage, managers: Any, model: Any) -> AgentResult:
         triage_model=triage,
         manager_model=managers,
         model=model,
+        supervisor_model=ScriptedSupervisor(),
         tools=fake_tools(),
         max_steps=6,
         max_delegations=3,
+        max_retries=2,
         min_confidence=0.7,
         today=TODAY,
     )
@@ -204,7 +207,8 @@ async def test_workers_in_both_departments_run_with_their_own_scripts() -> None:
 
     labels = [[s.agent for s in d.result.steps] for d in result.departments]
     assert labels == [["billing.payments"], ["orders.tracking"]]
-    assert result.model_calls == 1 + 4 + 2 + 1  # triage, 4 manager calls, 2 workers, merge
+    # triage, 4 manager calls, 2 workers, merge, supervisor
+    assert result.model_calls == 1 + 4 + 2 + 1 + 1
 
 
 async def test_two_parts_for_one_department_make_one_branch() -> None:
@@ -288,6 +292,7 @@ async def test_command_prints_each_department_and_the_parallel_times() -> None:
         out,
         FixedTriage(*TWO_PARTS),
         managers,
+        ScriptedSupervisor(),
     )
     text = out.getvalue()
     lines = [
@@ -300,8 +305,10 @@ async def test_command_prints_each_department_and_the_parallel_times() -> None:
         "── orders.manager",
         "── step 1 · merge",
         "   merges the departments' replies into one",
+        "── supervisor (40 in / 8 out tokens)",
+        "   approve",
         "══ in parallel: billing ",
-        "stop reason: answered · 4 model calls",
+        "stop reason: answered · 5 model calls",
     ]
     positions = [text.index(line) for line in lines]
     assert positions == sorted(positions)
@@ -317,6 +324,7 @@ async def test_live_two_part_message_runs_both_departments(
 ) -> None:
     from support_agent.agents.hand_loop import OpenAIModel
     from support_agent.agents.manager import OpenAIManagerModel
+    from support_agent.agents.supervisor import OpenAISupervisorModel
     from support_agent.agents.triage import OpenAITriageModel
 
     result = await run_routed(
@@ -324,9 +332,11 @@ async def test_live_two_part_message_runs_both_departments(
         triage_model=OpenAITriageModel(openai_client, settings.triage_model),
         manager_model=OpenAIManagerModel(openai_client, settings.openai_model),
         model=OpenAIModel(openai_client, settings.openai_model),
+        supervisor_model=OpenAISupervisorModel(openai_client, settings.supervisor_model),
         tools=live_tools,
         max_steps=settings.agent_max_steps,
         max_delegations=settings.manager_max_delegations,
+        max_retries=settings.supervisor_max_retries,
         min_confidence=settings.triage_min_confidence,
     )
     assert (result.routes, result.stop_reason) == (["billing", "orders"], "answered")

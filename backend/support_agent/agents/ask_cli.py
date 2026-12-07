@@ -6,13 +6,14 @@ running (`uv run store-api` in store_api/) for real order data.
 
 By default the message goes through triage first (Step 4.1) and is answered by the Orders
 or Billing department, where a manager delegates to workers (Step 4.2), or handed to a
-person. `--engine graph`
+person. A supervisor checks each reply and can send it back (Step 4.4). `--engine graph`
 runs the single LangGraph agent (Step 3.2), `--engine hand` the hand-written loop (3.1).
 `--show-graph` prints the engine's graph as a Mermaid diagram and needs no key.
 """
 
 import argparse
 import asyncio
+import dataclasses
 import io
 import sys
 from typing import TextIO
@@ -30,6 +31,7 @@ from support_agent.agents.store_client import (
     resolve_secret,
 )
 from support_agent.agents.store_tools import make_tools
+from support_agent.agents.supervisor import OpenAISupervisorModel, Review, SupervisorModel
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import OpenAITriageModel, TriageModel
 from support_agent.config import settings
@@ -65,6 +67,15 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=int,
         default=settings.manager_max_delegations,
         help="tasks a manager may hand out per message; default: %(default)s",
+    )
+    parser.add_argument(
+        "--supervisor-model", default=settings.supervisor_model, help="default: %(default)s"
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=settings.supervisor_max_retries,
+        help="times the supervisor may send a reply back; default: %(default)s",
     )
     parser.add_argument(
         "--max-steps", type=int, default=settings.agent_max_steps, help="default: %(default)s"
@@ -145,14 +156,50 @@ def print_agents(result: AgentResult, out: TextIO) -> None:
         turn = next(turns, None)
 
 
+def print_review(review: Review, out: TextIO) -> None:
+    turn = review.turn
+    print(
+        f"\n── supervisor ({turn.input_tokens} in / {turn.output_tokens} out tokens)",
+        file=out,
+    )
+    verdict = turn.verdict
+    if verdict is None:
+        print(f"   failed ({turn.error}) → hand over", file=out)
+        return
+    print(f"   {verdict.action}", file=out)
+    for p in verdict.problems:
+        who = f" · {p.department}" if p.department else ""
+        print(f'   ✗ {p.check}{who}: "{short(p.quote, 80)}": {short(p.why)}', file=out)
+    if verdict.feedback:
+        print(f"   feedback: {short(verdict.feedback)}", file=out)
+
+
 def print_trace(result: AgentResult, out: TextIO) -> None:
     print_triage(result, out)
-    # One block per department, in the order triage listed them (they ran in parallel).
-    for d in result.departments:
-        print(f"\n══ {d.name} ({d.seconds:.1f}s) · handles: {short('; '.join(d.parts))}", file=out)
-        print_agents(d.result, out)
-    print_agents(result, out)  # the merge step, or a single agent's steps
-    if len(result.departments) > 1:
+    # Round by round: the departments that ran (in parallel, in the order triage listed
+    # them), then the merge, then the supervisor. A retry starts the next round.
+    rounds = max([1, *(d.round for d in result.departments), *(r.round for r in result.reviews)])
+    for number in range(1, rounds + 1):
+        departments = [d for d in result.departments if d.round == number]
+        if number > 1:
+            again = ", ".join(d.name for d in departments) or "the merge only"
+            print(f"\n══ round {number}: sent back · retrying {again}", file=out)
+        for d in departments:
+            print(
+                f"\n══ {d.name} ({d.seconds:.1f}s) · handles: {short('; '.join(d.parts))}", file=out
+            )
+            print_agents(d.result, out)
+        # The merge step of this round (a merge step's number is its round), or, in round
+        # 1, a single agent's own steps and manager turns.
+        steps = [s for s in result.steps if s.agent != "merge" or s.number == number]
+        if number > 1:
+            steps = [s for s in steps if s.agent == "merge"]
+        turns = result.manager_turns if number == 1 else []
+        print_agents(dataclasses.replace(result, steps=steps, manager_turns=turns), out)
+        for review in result.reviews:
+            if review.round == number:
+                print_review(review, out)
+    if len(result.departments) > 1 and rounds == 1:
         times = " · ".join(f"{d.name} {d.seconds:.1f}s" for d in result.departments)
         print(f"\n══ in parallel: {times} · total {result.seconds:.1f}s", file=out)
     took = f" · {result.seconds:.1f}s" if result.seconds else ""
@@ -172,18 +219,21 @@ async def ask(
     out: TextIO,
     triage_model: TriageModel | None = None,
     manager_model: ManagerModel | None = None,
+    supervisor_model: SupervisorModel | None = None,
 ) -> AgentResult:
     if args.engine == "triage":
-        if triage_model is None or manager_model is None:
-            raise ValueError("the triage engine needs a triage model and a manager model")
+        if triage_model is None or manager_model is None or supervisor_model is None:
+            raise ValueError("the triage engine needs triage, manager and supervisor models")
         result = await run_routed(
             args.question,
             triage_model=triage_model,
             manager_model=manager_model,
             model=model,
+            supervisor_model=supervisor_model,
             tools=tools,
             max_steps=args.max_steps,
             max_delegations=args.max_delegations,
+            max_retries=args.max_retries,
             min_confidence=args.min_confidence,
         )
     else:
@@ -216,10 +266,12 @@ def main(argv: list[str] | None = None) -> int:
     model = OpenAIModel(client, args.model)
     triage_model = OpenAITriageModel(client, args.triage_model)
     manager_model = OpenAIManagerModel(client, args.model)
+    supervisor_model = OpenAISupervisorModel(client, args.supervisor_model)
 
     async def run() -> None:
         async with StoreClient(settings.store_api_url, store_token) as store:
-            await ask(args, model, make_tools(store), sys.stdout, triage_model, manager_model)
+            tools = make_tools(store)
+            await ask(args, model, tools, sys.stdout, triage_model, manager_model, supervisor_model)
 
     try:
         asyncio.run(run())

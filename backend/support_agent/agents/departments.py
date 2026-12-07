@@ -16,6 +16,9 @@ things up. Each department is its own compiled graph, used as one node by the tr
   4.3). A plain shared key, even `question`, would be written by both branches at once
   and LangGraph would refuse. The rest (reports, the current decision, the trace so far,
   the count of delegations) is private: the triage graph never sees it.
+- A retry (Step 4.4): when the supervisor sends a reply back, the triage graph sends this
+  department again with `round` 2 or 3 and the `feedback`: its previous reply and what
+  was wrong with it. The manager reads it after its parts and starts again from scratch.
 """
 
 import dataclasses
@@ -163,10 +166,13 @@ class Report:
     text: str
 
 
-def manager_messages(message: str, parts: list[str], reports: list[Report]) -> list[dict[str, Any]]:
+def manager_messages(
+    message: str, parts: list[str], reports: list[Report], feedback: str = ""
+) -> list[dict[str, Any]]:
     """What the manager reads: the customer's whole message, which parts of it are this
-    team's, then each report. The parts and reports come from our own system, so they go
-    in as developer messages, apart from the customer's words."""
+    team's, the supervisor's feedback on a retry, then each report. All but the first come
+    from our own system, so they go in as developer messages, apart from the customer's
+    words."""
     handles = "\n".join(f"- {part}" for part in parts)
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": message},
@@ -176,6 +182,8 @@ def manager_messages(message: str, parts: list[str], reports: list[Report]) -> l
             "Other teams answer the rest; don't mention it.",
         },
     ]
+    if feedback:
+        messages.append({"role": "developer", "content": feedback})
     for r in reports:
         content = f"Report from the {r.worker} worker.\nTask: {r.task}\n\n{r.text}"
         messages.append({"role": "developer", "content": content})
@@ -187,6 +195,9 @@ class DepartmentState(TypedDict):
     message: str  # the customer's whole message
     parts: list[str]  # what this department handles
     started: float  # time.perf_counter() when the branch was sent
+    # Only on a retry (Step 4.4): which round, and the supervisor's critique.
+    round: NotRequired[int]
+    feedback: NotRequired[str]
     # Shared with the triage graph; holds this department's one result once it ends.
     department_results: Annotated[list[DepartmentResult], operator.add]
     # Private to the department. NotRequired: the Send doesn't include them, so they are
@@ -216,7 +227,9 @@ def build_department(
         try:
             turn = await manager_model.decide(
                 instructions=instructions,
-                messages=manager_messages(state["message"], state["parts"], state["reports"]),
+                messages=manager_messages(
+                    state["message"], state["parts"], state["reports"], state.get("feedback", "")
+                ),
                 form=setup.form,
             )
         except Exception as exc:  # outage, or a form that fails its validator
@@ -229,7 +242,7 @@ def build_department(
         def finish(answer: str, stop_reason: StopReason) -> dict[str, Any]:
             result = AgentResult(answer, stop_reason, state["steps"], manager_turns=turns)
             seconds = time.perf_counter() - state["started"]
-            done = DepartmentResult(name, state["parts"], result, seconds)
+            done = DepartmentResult(name, state["parts"], result, seconds, state.get("round", 1))
             return update | {"department_results": [done]}
 
         decision = turn.decision

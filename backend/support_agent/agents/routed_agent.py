@@ -1,8 +1,11 @@
-"""Triage in front of the departments (Step 4.1), with parallel branches (Step 4.3).
+"""Triage in front of the departments (Step 4.1), with parallel branches (Step 4.3) and
+a supervisor checking every reply (Step 4.4).
 
     START → triage ─(Send)─▶ orders  ─┐
-                     ├─(Send)─▶ billing ─┴─▶ merge ─▶ END
-                     └──────▶ escalation ─────────▶ END
+                     ├─(Send)─▶ billing ─┴─▶ merge ─▶ supervisor ─(approve, hand over)─▶ END
+                     └──────▶ escalation ─▶ END            │
+               retry: Send to the departments at fault ◀───┤
+                      or back to merge only ◀──────────────┘
 
 Triage lists each thing the customer asks for; plan() groups the parts by department.
 The fan-out edge returns one Send per department involved, so one message can start
@@ -19,6 +22,14 @@ or a part nobody handles, one model call rewrites the replies into one message.
 
 Escalation hands over to a person (for now: the hand-over reply; Phase 6 adds the real
 queue). Triage that fails or refuses also escalates, instead of crashing the conversation.
+
+The supervisor (supervisor.py) checks each draft against the tool results. On a retry,
+only the departments its problems name run again, with the critique; a problem no single
+department owns re-runs just the merge. A retry adds a round: `department_results` keeps
+every attempt (the trace shows them all) and merge reads each department's latest one.
+After `max_retries` retries, a draft still rejected goes to a person, as does a failed
+supervisor call: an unchecked reply never goes out. The fixed hand-over reply skips the
+supervisor, since no model wrote it.
 """
 
 import logging
@@ -42,8 +53,16 @@ from support_agent.agents.hand_loop import (
     StopReason,
 )
 from support_agent.agents.manager import ManagerModel, ManagerTurn
+from support_agent.agents.supervisor import (
+    SUPERVISOR_INSTRUCTIONS,
+    Review,
+    SupervisorModel,
+    SupervisorTurn,
+    critique,
+    review_messages,
+)
 from support_agent.agents.tools import Tool
-from support_agent.agents.triage import Plan, TriageModel, TriageTurn, plan
+from support_agent.agents.triage import Department, Plan, TriageModel, TriageTurn, plan
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +77,7 @@ Combine them into one brief, friendly reply, in the order the customer asked.
 
 
 def merge_messages(
-    message: str, results: list[DepartmentResult], unhandled: list[str]
+    message: str, results: list[DepartmentResult], unhandled: list[str], feedback: str = ""
 ) -> list[dict[str, Any]]:
     """What the merge call reads: the customer's message, then each team's reply."""
     messages: list[dict[str, Any]] = [{"role": "user", "content": message}]
@@ -70,6 +89,8 @@ def merge_messages(
     if unhandled:
         parts = "; ".join(unhandled)
         messages.append({"role": "developer", "content": f"No team handles: {parts}"})
+    if feedback:  # a retry: the supervisor's critique of the last combined reply
+        messages.append({"role": "developer", "content": feedback})
     return messages
 
 
@@ -78,28 +99,46 @@ def joined(results: list[DepartmentResult]) -> str:
     return "\n\n".join(d.result.answer for d in results)
 
 
+def latest(results: list[DepartmentResult]) -> list[DepartmentResult]:
+    """Each department's latest attempt, in the order the departments first ran."""
+    by_name: dict[Department, DepartmentResult] = {}
+    for d in results:
+        by_name[d.name] = d  # a later round replaces the earlier one, keeping its place
+    return list(by_name.values())
+
+
+TEAMS: dict[Department, str] = {name: setup.team for name, setup in DEPARTMENTS.items()}
+
+
 class RoutedState(TypedDict):
     question: str
     triage: TriageTurn | None
     plan: Plan | None
-    # Each department adds its one result; the reducer collects them in Send order.
+    # Each department adds its one result per round; the reducer collects them in Send
+    # order. Retries add more, so this holds every attempt (latest() picks the current).
     department_results: Annotated[list[DepartmentResult], operator.add]
-    result: AgentResult | None  # the final answer, set by merge or escalation
+    merge_steps: Annotated[list[Step], operator.add]  # a merge step's number is its round
+    draft: AgentResult | None  # the reply merge wrote this round, for the supervisor
+    reviews: Annotated[list[Review], operator.add]  # one per round the supervisor checked
+    result: AgentResult | None  # the final answer, set by the supervisor or escalation
 
 
 def build_routed_graph(
     triage_model: TriageModel,
     manager_model: ManagerModel,
     model: Model,
+    supervisor_model: SupervisorModel,
     *,
     tools: dict[str, Tool],
     max_steps: int,
     max_delegations: int,
+    max_retries: int,
     today: date,
     min_confidence: float,
 ) -> CompiledStateGraph[Any]:
     """The compiled triage graph. Run it with run_routed()."""
     merge_instructions = MERGE_INSTRUCTIONS.format(today=today.isoformat())
+    supervisor_instructions = SUPERVISOR_INSTRUCTIONS.format(today=today.isoformat())
 
     async def triage(state: RoutedState) -> dict[str, Any]:
         try:
@@ -123,10 +162,13 @@ def build_routed_graph(
         ]
 
     async def merge(state: RoutedState) -> dict[str, Any]:
-        """Runs once, after every branch has finished."""
-        results = state["department_results"]
+        """Runs once per round, after every branch sent in it has finished. Writes the
+        draft; the supervisor decides whether it goes out."""
+        results = latest(state["department_results"])
         message_plan = state["plan"]
         assert message_plan is not None
+        reviews = state["reviews"]
+        this_round = len(reviews) + 1
         # Any department that couldn't answer decides the stop reason: a person is needed.
         stop_reason: StopReason = next(
             (d.result.stop_reason for d in results if d.result.stop_reason != "answered"),
@@ -135,19 +177,107 @@ def build_routed_graph(
         if len(results) == 1 and not message_plan.unhandled:
             # One department, nothing else asked: its reply is the answer, no extra call.
             answer = results[0].result.answer
-            return {"result": AgentResult(answer, stop_reason, departments=results)}
+            return {"draft": AgentResult(answer, stop_reason, departments=results)}
+        feedback = ""
+        if reviews and (verdict := reviews[-1].turn.verdict) is not None:
+            feedback = critique(verdict, reviews[-1].draft, None)
         try:
             turn = await model.respond(
                 instructions=merge_instructions,
-                history=merge_messages(state["question"], results, message_plan.unhandled),
+                history=merge_messages(
+                    state["question"], results, message_plan.unhandled, feedback
+                ),
                 tools=[],
             )
-            step = Step(1, turn.text, [], turn.input_tokens, turn.output_tokens, agent="merge")
+            step = Step(
+                this_round, turn.text, [], turn.input_tokens, turn.output_tokens, agent="merge"
+            )
             answer, steps = turn.text.strip() or joined(results), [step]
         except Exception:
             logger.exception("Merging the replies failed")
             answer, steps = joined(results), []
-        return {"result": AgentResult(answer, stop_reason, steps, departments=results)}
+        draft = AgentResult(answer, stop_reason, steps, departments=results)
+        return {"draft": draft, "merge_steps": steps}
+
+    async def supervisor(state: RoutedState) -> dict[str, Any]:
+        """Checks the draft. Sets the final result, unless it sends the draft back."""
+        draft, message_plan = state["draft"], state["plan"]
+        assert draft is not None and message_plan is not None
+
+        def final(answer: str, stop_reason: StopReason, reviews: list[Review]) -> AgentResult:
+            return AgentResult(
+                answer,
+                stop_reason,
+                state["merge_steps"],
+                departments=state["department_results"],
+                reviews=reviews,
+            )
+
+        if draft.answer == HANDOVER_REPLY:  # our fixed text: nothing a model wrote to check
+            return {"result": final(draft.answer, draft.stop_reason, state["reviews"])}
+        this_round = len(state["reviews"]) + 1
+        try:
+            turn = await supervisor_model.review(
+                instructions=supervisor_instructions,
+                messages=review_messages(
+                    state["question"],
+                    draft.departments,
+                    TEAMS,
+                    message_plan.unhandled,
+                    draft.answer,
+                ),
+            )
+        except Exception as exc:  # outage, or a form that fails its validator
+            logger.exception("The supervisor failed")
+            turn = SupervisorTurn(None, error=type(exc).__name__)
+        review = Review(this_round, draft.answer, turn)
+        reviews = [*state["reviews"], review]
+        verdict = turn.verdict
+        if verdict is None:  # fail closed: an unchecked draft is never sent
+            return {
+                "reviews": [review],
+                "result": final(HANDOVER_REPLY, "supervisor_failed", reviews),
+            }
+        if verdict.action == "approve":
+            return {"reviews": [review], "result": final(draft.answer, draft.stop_reason, reviews)}
+        if verdict.action == "escalate":
+            result = final(HANDOVER_REPLY, "supervisor_escalated", reviews)
+            return {"reviews": [review], "result": result}
+        if this_round > max_retries:  # the graph counts retries, not the model
+            return {"reviews": [review], "result": final(HANDOVER_REPLY, "review_limit", reviews)}
+        return {"reviews": [review]}  # a retry: after_review() picks who goes again
+
+    def after_review(state: RoutedState) -> str | list[Send]:
+        """The conditional edge after the supervisor: END once there's a result, else a
+        retry. The departments its problems name run again, each with its own critique;
+        if it names none of this message's departments, only the merge runs again (with
+        one department there is no merge call, so that department runs again)."""
+        if state["result"] is not None:
+            return END
+        message_plan, review = state["plan"], state["reviews"][-1]
+        verdict = review.turn.verdict
+        assert message_plan is not None and verdict is not None
+        named = {p.department for p in verdict.problems}
+        targets = [name for name in message_plan.departments if name in named]
+        if not targets:
+            if len(message_plan.departments) > 1:
+                return "merge"
+            targets = list(message_plan.departments)
+        previous = {d.name: d.result.answer for d in latest(state["department_results"])}
+        started = time.perf_counter()
+        return [
+            Send(
+                name,
+                {
+                    "message": state["question"],
+                    "parts": message_plan.departments[name],
+                    "started": started,
+                    "round": review.round + 1,
+                    "feedback": critique(verdict, previous[name], name),
+                },
+            )
+            for name in targets
+        ]
 
     async def escalation(state: RoutedState) -> dict[str, Any]:
         return {"result": AgentResult(HANDOVER_REPLY, "escalated")}
@@ -167,10 +297,12 @@ def build_routed_graph(
         builder.add_node(name, department)  # a compiled graph as a node: a subgraph
         builder.add_edge(name, "merge")  # fan-in: merge waits for every branch sent
     builder.add_node("merge", merge)
+    builder.add_node("supervisor", supervisor)
     builder.add_node("escalation", escalation)
     builder.add_edge(START, "triage")
     builder.add_conditional_edges("triage", fan_out, [*DEPARTMENTS, "escalation"])
-    builder.add_edge("merge", END)
+    builder.add_edge("merge", "supervisor")
+    builder.add_conditional_edges("supervisor", after_review, [*DEPARTMENTS, "merge", END])
     builder.add_edge("escalation", END)
     return builder.compile()
 
@@ -181,21 +313,26 @@ async def run_routed(
     triage_model: TriageModel,
     manager_model: ManagerModel,
     model: Model,
+    supervisor_model: SupervisorModel,
     tools: dict[str, Tool],
     max_steps: int,
     max_delegations: int,
+    max_retries: int,
     min_confidence: float,
     today: date | None = None,
 ) -> AgentResult:
-    """Triage one customer message and answer it in the right departments. The result
-    also carries the triage form, the plan and how long it all took."""
+    """Triage one customer message, answer it in the right departments and have the
+    supervisor check the reply. The result also carries the triage form, the plan, every
+    review and how long it all took."""
     graph = build_routed_graph(
         triage_model,
         manager_model,
         model,
+        supervisor_model,
         tools=tools,
         max_steps=max_steps,
         max_delegations=max_delegations,
+        max_retries=max_retries,
         today=today or date.today(),
         min_confidence=min_confidence,
     )
@@ -204,6 +341,9 @@ async def run_routed(
         "triage": None,
         "plan": None,
         "department_results": [],
+        "merge_steps": [],
+        "draft": None,
+        "reviews": [],
         "result": None,
     }
     started = time.perf_counter()
@@ -228,15 +368,24 @@ class _UnusedManager:
         raise RuntimeError("this graph is only for drawing")
 
 
+class _UnusedSupervisor:
+    """Stands in for the supervisor when the graph is only drawn, never run."""
+
+    async def review(self, **_: Any) -> SupervisorTurn:
+        raise RuntimeError("this graph is only for drawing")
+
+
 def draw_routed_graph() -> str:
     """The triage graph as a Mermaid diagram, with the departments drawn open (xray)."""
     graph = build_routed_graph(
         _UnusedTriage(),
         _UnusedManager(),
         _UnusedModel(),
+        _UnusedSupervisor(),
         tools={},
         max_steps=1,
         max_delegations=1,
+        max_retries=1,
         today=date.today(),
         min_confidence=0.5,
     )

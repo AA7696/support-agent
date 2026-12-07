@@ -706,3 +706,35 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 6. Why is there no merge call for a single department? What happens if the merge call fails?
 7. Why did the old test fakes stop working with parallel branches, and how do the new ones avoid it?
 8. Why did splitting a message make triage mislabel a refund, and what fixed it?
+
+
+## Step 4.4: Supervisor
+
+**What was built:** every reply the agents write is checked by a second model before it goes out. It can approve it, send it back to be fixed (at most twice) or hand the case to a person.
+
+**LLM-as-judge.** A model that grades another model's output instead of producing its own. It fills in a form (`Verdict`: approve, retry or escalate, plus a list of problems), so the code can act on it and the trace shows exactly what was wrong.
+
+**Grounding.** A judge with nothing to check against can only say whether a reply *sounds* right. This one gets the evidence: every tool call each department made and what came back. Then "is ₹1,000 right?" has an answer: `get_payments` said 1499.00. The prompt also says what is *not* a problem (the same value in another format, leaving out a detail nobody asked for), or a judge sends back good replies over wording.
+
+**A reflection loop.** Generate → critique → revise. The critique goes back to whoever wrote the faulty part: only the departments the problems name run again, each reading its previous reply and its own problems. A problem no single department owns (a fact the merge dropped) re-runs only the merge. A department starts its retry from scratch and looks things up again, because a rewrite can't fix a fact no tool ever fetched.
+
+**Bounded retries.** The graph counts the rounds, not the model. After 2 retries (3 drafts) a reply still rejected goes to a person with `review_limit`. Without a cap, a department that keeps making the same mistake and a judge that keeps rejecting it would loop until `recursion_limit` stops the whole graph.
+
+**Fail closed.** If the supervisor's call fails, the draft is not sent: a person takes over (`supervisor_failed`). A safety check that lets everything through when it breaks isn't a check. The fixed hand-over reply skips the supervisor, since no model wrote it.
+
+**Loops in a LangGraph graph.** A conditional edge can point backwards: after `supervisor`, it returns `END`, `"merge"`, or a list of `Send`s to departments, which flow into `merge` and the supervisor again. Each pass is a round. `department_results` keeps its `operator.add` reducer and holds every attempt, each tagged with its round. `latest()` picks each department's current one for the merge, so the trace can still show the rejected first try.
+
+**Cost and accuracy.** One review is one call that reads everything (about 2,000 tokens in for a two-department message), so it costs about as much as a manager call. A retry costs a whole department again. Live, gpt-5-mini caught a wrong refund amount and approved the correct one 10 times out of 10, and none of the existing live scenarios were sent back.
+
+**Testing a judge.** Offline, the supervisor is scripted, so the tests are about what the graph *does* with each verdict. Deliberately breaking the code (failing open, removing the cap, dropping the feedback) made exactly the matching tests fail. Whether the judge's verdicts are *right* is a separate question for live tests, and later for Phase 8's test set.
+
+### Test yourself
+1. What makes a judge "grounded", and what is the evidence in this project?
+2. Why does the verdict come as a form instead of free text?
+3. A retry names Billing in a two-department message. Which nodes run again, and what does the Billing manager read that it didn't the first time?
+4. When does a retry re-run only the merge? Why can't that happen with a single department?
+5. Who counts the retries, the model or the graph? Why does it matter?
+6. The supervisor's API call times out. What does the customer get, and why not the draft?
+7. Why does the fixed hand-over reply skip the supervisor?
+8. `department_results` still uses `operator.add`. How does merge avoid using a department's rejected reply?
+9. What would go wrong if the prompt didn't say that "1499.00" and "₹1,499" are the same value?

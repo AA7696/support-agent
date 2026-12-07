@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 4.4: Supervisor** ⏳. Next up: a supervisor checks every draft reply for accuracy, tone and policy, and sends it back for a retry (at most twice) or escalates.
+**Step 5.1: SQS queue and worker process** ⏳. Next up: support-api puts each customer message on the queue and support-worker picks it up and runs the agents, so the two halves of the system finally connect.
 
 ## Planning (finished 2026-12-04)
 
@@ -43,7 +43,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | 4. Multi-layer agents | 4.1 Triage and routing (structured output with a Pydantic `Triage` form, `orders`/`billing`/`other`, a conditional edge to Orders, Billing or escalation, confidence threshold 0.7, departments with their own tools, triage on gpt-5-mini after nano misrouted live, 233 offline tests + 5 live/store) | ✅ | 2026-12-06 |
 | | 4.2 Managers and workers as subgraphs (each department a compiled subgraph sharing `question` and `result` with triage; a tool-less manager fills in a per-department delegate-or-reply form; 4 workers with 2 tools each, seeing only their task; delegation cap 3; labelled trace; refunds worker moved to `track_shipment` after a live gap, 257 offline tests + 6 live/store) | ✅ | 2026-12-07 |
 | | 4.3 Parallel branches and merging (triage lists 1–3 requests, `plan()` groups parts by department, `Send` fans out one branch per department, `department_results` with a list reducer, `merge` passes one reply through or combines several in one call, run times in the trace, sharper category wording after a live misroute, 276 offline tests + 7 live/store) | ✅ | 2026-12-07 |
-| | 4.4 Supervisor | ⏳ | |
+| | 4.4 Supervisor (gpt-5-mini judge after `merge`, grounded in every tool result; a `Verdict` form approve/retry/escalate with problems by check and department; a retry re-runs only the departments at fault with the critique, or only the merge; capped at 2 retries, then `review_limit`; fails closed; rounds in the trace, 302 offline tests + 9 live/store) | ✅ | 2026-12-07 |
 | 5. Async and live updates | 5.1 SQS queue and worker process | ⏳ | |
 | | 5.2 Saving agent state to Postgres | ⏳ | |
 | | 5.3 Redis pub/sub and SSE | ⏳ | |

@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 4.3 (parallel branches and merging), 2026-12-07.
+**Last updated:** after Step 4.4 (supervisor), 2026-12-07.
 
 ---
 
@@ -45,7 +45,7 @@ flowchart LR
     sqs["ElasticMQ (SQS)"]:::idle
 
     dev -->|question| cli --> agentgraph
-    agentgraph <-->|triage, manager, worker,<br/>merge calls| openai
+    agentgraph <-->|triage, manager, worker,<br/>merge, supervisor calls| openai
     agentgraph --> tools --> client
     client -->|"GET /orders/{n}<br/>/shipments · /payments"| sapi --> storedb
 
@@ -70,13 +70,20 @@ flowchart TD
     plan -->|"Send(billing, parts)"| billing["<b>Billing department</b><br/>subgraph, see §3"]
     orders -->|"department_results<br/>(list reducer)"| merge
     billing -->|"department_results<br/>(list reducer)"| merge
-    merge["<b>merge</b><br/>1 department: pass reply through<br/>several or unhandled parts: 1 model call"]
-    merge --> ans["AgentResult<br/>answer, stop reason, trace, tokens, seconds"]
+    merge["<b>merge</b><br/>latest reply per department<br/>1 department: pass reply through<br/>several or unhandled parts: 1 model call"]
+    merge -->|draft| sup{"<b>supervisor</b> (gpt-5-mini)<br/>Verdict form, checks the draft<br/>against every tool result"}
+    sup -->|approve| ans
+    sup -->|"escalate · failed call ·<br/>still rejected after 2 retries"| hand["hand-over reply<br/>supervisor_escalated · supervisor_failed · review_limit"]
+    hand --> ans
+    sup -->|"retry: Send(department, round, feedback)<br/>only the departments at fault"| orders
+    sup -->|"retry: Send(…)"| billing
+    sup -->|"retry: no department at fault"| merge
+    ans["AgentResult<br/>answer, stop reason, every attempt,<br/>reviews, tokens, seconds"]
     esc --> ans
-    ans --> out["Printed trace + answer in the terminal"]
+    ans --> out["Printed trace (round by round) + answer in the terminal"]
 ```
 
-The two `Send` branches run **at the same time**. `merge` runs once, after every branch that was sent has finished.
+The two `Send` branches run **at the same time**. `merge` runs once per round, after every branch sent in that round has finished. A hand-over reply that a department wrote itself skips the supervisor (no model wrote it) and goes straight to the result.
 
 ## 3. Inside a department
 
@@ -84,14 +91,16 @@ Each department is the same shape: a manager with no tools that decides, and wor
 
 ```mermaid
 flowchart LR
-    inp["Send payload<br/>message, parts, started"] --> mgr
+    inp["Send payload<br/>message, parts, started<br/>+ round, feedback on a retry"] --> mgr
     mgr{"<b>manager</b><br/>fills in a form:<br/>delegate or reply"}
     mgr -->|"delegate (task)"| w1["worker A"]
     mgr -->|"delegate (task)"| w2["worker B"]
     w1 -->|report| mgr
     w2 -->|report| mgr
-    mgr -->|"reply · cap of 3 delegations · failure"| outr["DepartmentResult<br/>→ department_results"]
+    mgr -->|"reply · cap of 3 delegations · failure"| outr["DepartmentResult (with its round)<br/>→ department_results"]
 ```
+
+On a retry the manager reads the supervisor's feedback (its previous reply and the problems with it) after its parts, and starts again with no reports, so its workers look everything up again.
 
 | Department | Worker | Tools |
 |---|---|---|
@@ -151,8 +160,8 @@ flowchart LR
     api -.->|"enqueue (5.1)"| sqs["SQS"]
     sqs -.->|"job (5.1)"| wk["support-worker"]
     wk -.->|"runs"| agents["Agent graph<br/>triage → departments → merge"]
-    agents -.->|"draft (4.4)"| sup["supervisor<br/>accuracy, tone, policy"]
-    sup -.->|"retry ≤ 2 (4.4)"| agents
+    agents -->|draft| sup["supervisor<br/>accuracy, tone, policy"]
+    sup -->|"retry ≤ 2"| agents
     sup -.->|"policy check (6.1)"| pol["policy engine"]
     pol -.->|"risky action (6.2)"| human["human approval<br/>dashboard (7.3)"]
     agents -->|tools| store["store-api"]
@@ -168,3 +177,4 @@ flowchart LR
 | Step | What changed in the flow |
 |---|---|
 | 4.3 | Doc created. Triage now splits a message into parts; `Send` fans out to Orders and Billing in parallel; `merge` joins the replies. |
+| 4.4 | `merge` now writes a draft that the `supervisor` checks against the tool results. Approve ends the run; a retry sends the departments at fault (or only the merge) round again with feedback, at most twice; otherwise a hand-over. §6's supervisor arrows are now built. |

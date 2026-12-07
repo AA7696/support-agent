@@ -351,13 +351,21 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
     async def fake_ask(
-        args: Any, model: OpenAIModel, tools: Any, out: Any, triage_model: Any, manager: Any
+        args: Any,
+        model: OpenAIModel,
+        tools: Any,
+        out: Any,
+        triage_model: Any,
+        manager: Any,
+        supervisor: Any,
     ) -> None:
         seen.update(
             question=args.question,
             model=model.model,
             triage_model=triage_model.model,
             manager_model=manager.model,
+            supervisor_model=supervisor.model,
+            retries=args.max_retries,
             steps=args.max_steps,
             tools=sorted(tools),
         )
@@ -365,12 +373,15 @@ def test_command_runs_with_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
     monkeypatch.setattr(ask_cli, "resolve_secret", lambda ref: "store-token")
     monkeypatch.setattr(ask_cli, "ask", fake_ask)
-    assert ask_cli.main(["Hi", "--model", "m", "--triage-model", "t", "--max-steps", "3"]) == 0
+    argv = ["Hi", "--model", "m", "--triage-model", "t", "--supervisor-model", "s"]
+    assert ask_cli.main([*argv, "--max-retries", "1", "--max-steps", "3"]) == 0
     assert seen == {
         "question": "Hi",
         "model": "m",
         "triage_model": "t",
         "manager_model": "m",
+        "supervisor_model": "s",
+        "retries": 1,
         "steps": 3,
         "tools": ["get_payments", "lookup_order", "search_policy", "track_shipment"],
     }
