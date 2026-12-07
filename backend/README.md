@@ -155,6 +155,24 @@ Every run saves its state after each step in Postgres (LangGraph's `AsyncPostgre
 - The checkpoint tables are made by a migration (below). The worker refuses to start if a
   newer `langgraph-checkpoint-postgres` brings migrations the database lacks.
 
+## Live updates (Step 5.3)
+
+The worker publishes each run's progress to a Redis stream per conversation
+(`tenant:{tenant_id}:conversation:{conversation_id}:events`), and staff can watch it:
+
+```bash
+curl -N -H "Authorization: Bearer <token>"   http://127.0.0.1:8002/conversations/<conversation id>/events
+```
+
+- `event: run` (`started`, `answered`, `handed_over`, `will_retry`, `failed`), `event: step`
+  (`agent` and `node`, e.g. `billing/payments` `tools`), `event: reply` (the saved reply).
+- Every event has an `id:`. Reconnect with `-H "Last-Event-ID: <id>"` to get only what came
+  after it; without it you get everything kept (about 1,000 events, for a day), then live.
+- A `: ping` line every 15 s keeps an idle connection open.
+- Publishing is best effort: with Redis down the worker warns at startup and replies are
+  still saved; only the live view is missing.
+- Tests use Redis database 15, so they never touch the dev streams in database 0.
+
 ## Windows note
 
 psycopg's async mode can't use Windows' default Proactor event loop, so the api, the worker

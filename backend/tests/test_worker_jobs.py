@@ -19,25 +19,33 @@ from support_agent.db.models import (
     MessageSender,
     Tenant,
 )
+from support_agent.events import EventPublisher, NoEvents, ReplyEvent, StepCallback
 from support_agent.queue import Job
 from support_agent.worker.jobs import JobHandler
 from tests.conftest import TenantData, TwoTenants
+from tests.fake_events import RecordingEvents
 from tests.fake_queue import FakeQueue
 
 pytestmark = pytest.mark.anyio
 
 
 class FakeAgents:
-    """Answers with the given results in order (an exception: raised); records the calls."""
+    """Answers with the given results in order (an exception: raised); records the calls.
+    Before each, reports `steps` (agent, node) to on_step, as the graph does."""
 
-    def __init__(self, *results: AgentResult | Exception):
+    def __init__(self, *results: AgentResult | Exception, steps: tuple[tuple[str, str], ...] = ()):
         self.results = list(results)
+        self.steps = steps
         self.calls: list[tuple[str, str]] = []
         self.thread_ids: list[str] = []
 
-    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult:
+    async def __call__(
+        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+    ) -> AgentResult:
         self.calls.append((question, tenant.slug))
         self.thread_ids.append(thread_id)
+        for agent, node in self.steps:
+            await on_step(agent, node)
         result = self.results.pop(0)
         if isinstance(result, Exception):
             raise result
@@ -54,13 +62,16 @@ class Setup:
     queue: FakeQueue
     job: Job
 
-    def handler(self, agents: FakeAgents, max_receives: int = 3) -> JobHandler:
+    def handler(
+        self, agents: FakeAgents, max_receives: int = 3, events: EventPublisher | None = None
+    ) -> JobHandler:
         return JobHandler(
             queue=self.queue,
             sessions=self.tenants.sessions,
             run_agents=agents,
             max_receives=max_receives,
             stale_after=timedelta(seconds=150),
+            events=events or NoEvents(),
         )
 
     async def run(self) -> AgentRun:
@@ -161,13 +172,10 @@ async def test_two_workers_finishing_the_same_run_post_one_reply(setup: Setup) -
     """The last line of defence: both claimed (one thought the other dead) and both
     finished. The unique reply per run refuses the second save."""
     handler = setup.handler(FakeAgents())
-    assert (
-        await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("A")) == "answered"
-    )
-    assert (
-        await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("B"))
-        == "already_done"
-    )
+    first = await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("A"))
+    second = await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("B"))
+    assert first[0] == "answered" and first[1] is not None  # the reply's id
+    assert second == ("already_done", None)
     assert [m.content for m in await setup.replies()] == ["A"]
 
 
@@ -265,3 +273,68 @@ def test_job_bodies_round_trip_and_bad_ones_are_none() -> None:
     assert Job.from_body(job.to_body()) == job
     for bad in ["", "[]", "{}", '{"agent_run_id": "x", "tenant_id": "y"}', "null"]:
         assert Job.from_body(bad) is None
+
+
+# --- Live updates (Step 5.3) --------------------------------------------------------------------
+
+STEPS = (("main", "triage"), ("orders", "manager"), ("main", "supervisor"))
+
+
+async def test_an_answered_run_publishes_its_progress_then_the_reply(setup: Setup) -> None:
+    events = RecordingEvents()
+    agents = FakeAgents(answered(), steps=STEPS)
+    await setup.handler(agents, events=events).handle(setup.queue.deliver(setup.job))
+
+    assert events.summary() == [
+        "run started",
+        "step main/triage",
+        "step orders/manager",
+        "step main/supervisor",
+        "reply",
+        "run answered",
+    ]
+    a = setup.tenants.a
+    assert {(t, c) for t, c, _ in events.published} == {(a.tenant.id, a.conversation.id)}
+    assert {e.run_id for _, _, e in events.published} == {setup.job.agent_run_id}
+    reply = events.published[-2][2]
+    [saved] = await setup.replies()
+    assert isinstance(reply, ReplyEvent)
+    assert (reply.message_id, reply.content) == (saved.id, "It arrives tomorrow.")
+
+
+async def test_a_hand_over_and_a_resume_show_in_the_last_event(setup: Setup) -> None:
+    events = RecordingEvents()
+    result = AgentResult(HANDOVER_REPLY, "step_limit", resumed=True)
+    await setup.handler(FakeAgents(result), events=events).handle(setup.queue.deliver(setup.job))
+    assert events.summary() == ["run started", "reply", "run handed_over (resumed)"]
+
+
+async def test_failures_publish_will_retry_then_failed(setup: Setup) -> None:
+    events = RecordingEvents()
+    agents = FakeAgents(RuntimeError("store down"), RuntimeError("store down"))
+    handler = setup.handler(agents, max_receives=2, events=events)
+    await handler.handle(setup.queue.deliver(setup.job))
+    await handler.handle(setup.queue.deliver(setup.job))
+    assert events.summary() == ["run started", "run will_retry", "run started", "run failed"]
+
+
+async def test_a_job_for_a_finished_run_publishes_nothing(setup: Setup) -> None:
+    events = RecordingEvents()
+    handler = setup.handler(FakeAgents(answered()), events=events)
+    await handler.handle(setup.queue.deliver(setup.job))
+    published = len(events.published)
+    assert await handler.handle(setup.queue.deliver(setup.job)) == "already_done"
+    assert len(events.published) == published
+
+
+async def test_a_worker_that_lost_the_save_announces_nothing(setup: Setup) -> None:
+    """Another worker saved the reply first (and announced it): no second reply event."""
+    events = RecordingEvents()
+    handler = setup.handler(FakeAgents(answered("B")), events=events)
+    await handler.save(setup.job.tenant_id, setup.job.agent_run_id, answered("A"))
+    async with setup.tenants.session_for(setup.tenants.a) as s:  # claimable again
+        run = await s.get_one(AgentRun, setup.job.agent_run_id)
+        run.status = AgentRunStatus.QUEUED
+        await s.commit()
+    await handler.handle(setup.queue.deliver(setup.job))
+    assert events.summary() == ["run started"]

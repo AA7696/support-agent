@@ -6,20 +6,20 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 5.2 (saving agent state to Postgres), 2026-12-07.
+**Last updated:** after Step 5.3 (Redis Streams and SSE), 2026-12-07.
 
 ---
 
 ## 1. The whole system today
 
-A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
+A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. Each step, the reply and the run's status are also published to a Redis stream per conversation, which support-api streams to staff as Server-Sent Events. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
 ```mermaid
 flowchart LR
     subgraph people[People]
         cust["Customer<br/>(curl today; chat widget 7.1)"]
         dev["Developer at the terminal"]
-        staff["Support staff<br/>(curl / Swagger UI today)"]
+        staff["Support staff<br/>(curl / Swagger UI today;<br/>dashboard 7.2)"]
     end
 
     subgraph backend["backend/ (support_agent)"]
@@ -45,7 +45,7 @@ flowchart LR
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
 
-    redis["Redis"]:::idle
+    redis["Redis<br/>one stream per conversation<br/>tenant:{t}:conversation:{c}:events"]
 
     cust -->|"POST /public/{slug}/messages"| api
     api -->|"message + queued run"| supportdb
@@ -61,9 +61,10 @@ flowchart LR
 
     staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps"| api
     api -->|"list a run's checkpoints"| ckpt
-    api -.->|"live updates (5.3)"| redis
-
-    classDef idle fill:#eee,stroke:#999,color:#777
+    worker -->|"XADD: run status, steps, reply<br/>(best effort)"| redis
+    redis -->|"XREAD after Last-Event-ID"| api
+    api -->|"GET /conversations/{id}/events<br/>(SSE, ping every 15 s)"| staff
+    api -.->|"customer stream (7.1)"| cust
 ```
 
 ## 2. A customer message through the queue
@@ -78,6 +79,8 @@ sequenceDiagram
     participant Q as agent-runs (SQS)
     participant W as support-worker
     participant G as Agent graph
+    participant R as Redis stream
+    participant S as Staff (SSE)
 
     C->>A: POST /public/{slug}/messages (email, content)
     A->>DB: customer, conversation, message, agent run (queued): commit
@@ -86,13 +89,21 @@ sequenceDiagram
     W->>Q: receive (long poll, up to 20 s)
     Q-->>W: job (hidden from others for 300 s)
     W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned)
+    W->>R: run started
     Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
     W->>G: run_routed(message, tenant's store tools, thread tenant:{t}:run:{r})
     Note over G: reads the thread first: nothing saved → start with the message;<br/>pending nodes → resume from the last checkpoint (resumes + 1);<br/>finished → return the saved result
     G->>DB: checkpoint after every step (durability sync)
+    G-->>W: on_step(agent, node) as each node finishes
+    W->>R: step (main/triage, billing/manager, billing/payments/tools …)
     G-->>W: AgentResult
     W->>DB: reply (unique per run) + run succeeded + conversation status: one commit
+    W->>R: reply, then run answered / handed_over (after the commit)
     W->>Q: delete the job
+    S->>A: GET /conversations/{id}/events (Bearer, Last-Event-ID on reconnect)
+    A->>R: XREAD after that id, waiting up to 5 s at a time
+    R-->>A: new entries
+    A-->>S: id · event · data (the stream id is the SSE id)
     Note over W,Q: the graph raises → no delete: delivered again after 300 s;<br/>3rd receive fails → run failed, conversation to a person, job → agent-runs-dlq;<br/>worker killed → job back after 300 s, the next worker reclaims the run and resumes it
 ```
 
@@ -208,8 +219,9 @@ flowchart LR
     agents -->|tools| store["store-api"]
     wk -->|"reply, run status"| pg[("Postgres")]
     wk -->|checkpoints| pg
-    wk -.->|"events (5.3)"| redis["Redis pub/sub"]
-    redis -.->|"SSE (5.3)"| dash["Dashboard / widget"]
+    wk -->|events| redis["Redis Streams"]
+    redis -->|"SSE (staff, curl today)"| api
+    api -.->|"SSE (dashboard 7.2, widget 7.1)"| dash["Dashboard / widget"]
 ```
 
 ---
@@ -222,3 +234,4 @@ flowchart LR
 | 4.4 | `merge` now writes a draft that the `supervisor` checks against the tool results. Approve ends the run; a retry sends the departments at fault (or only the merge) round again with feedback, at most twice; otherwise a hand-over. §6's supervisor arrows are now built. |
 | 5.1 | The two halves are joined. `POST /public/{slug}/messages` saves the message and a queued run, then sends a job (ids only) to SQS and returns 202. `support-worker` long-polls, claims the run, runs the graph, saves the reply (one per run) and deletes the job; failures are delivered again and end in the DLQ after 3 receives. New §2; old §2–§6 renumbered §3–§7; §7's queue and worker arrows are now built. |
 | 5.2 | The graph now saves a checkpoint after every step in Postgres, under one thread per run (`tenant:{t}:run:{r}`). A worker that reclaims an abandoned run resumes it from the last checkpoint instead of starting over. Staff can list a conversation's steps with `GET /conversations/{id}/steps`. §1 gains the checkpoint tables, §2 shows the resume, and §7's checkpoint arrow is now built. |
+| 5.3 | The worker publishes `run`, `step` and `reply` events to one Redis stream per conversation (best effort, after the database has them). `GET /conversations/{id}/events` streams them to staff as SSE, replaying from `Last-Event-ID` on reconnect, with a ping every 15 s. §1: Redis is no longer idle; §2 shows the publishing and the stream; §7's event arrows are now built (the dashboard and widget come in Phase 7). |

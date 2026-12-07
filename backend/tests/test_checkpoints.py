@@ -82,7 +82,9 @@ class Scenario:
         self.merge = ScriptedModel(answer("Merged reply."))
         self.supervisor = ScriptedSupervisor()
 
-    async def run(self, saver: AsyncPostgresSaver, thread_id: str) -> AgentResult:
+    async def run(
+        self, saver: AsyncPostgresSaver | None, thread_id: str | None, on_step: Any = None
+    ) -> AgentResult:
         return await run_routed(
             "Refund ORD-10001, and change the address on ORD-10005.",
             triage_model=self.triage,
@@ -99,6 +101,7 @@ class Scenario:
             today=TODAY,
             checkpointer=saver,
             thread_id=thread_id,
+            on_step=on_step,
         )
 
 
@@ -156,7 +159,7 @@ async def test_a_checkpointer_needs_a_thread_and_the_other_way_round(
     checkpointer: AsyncPostgresSaver,
 ) -> None:
     with pytest.raises(ValueError, match="both a checkpointer and a thread id"):
-        await Scenario().run(checkpointer, None)  # type: ignore[arg-type]
+        await Scenario().run(checkpointer, None)
 
 
 # --- What is saved ------------------------------------------------------------------------
@@ -256,7 +259,7 @@ async def test_the_worker_resumes_a_failed_run_on_its_next_delivery(
     run = await queued_run(two_tenants, two_tenants.a)
     scenario = Scenario()
 
-    async def agents(question: str, tenant: Tenant, thread_id: str) -> AgentResult:
+    async def agents(question: str, tenant: Tenant, thread_id: str, on_step: Any) -> AgentResult:
         return await scenario.run(checkpointer, thread_id)
 
     queue = FakeQueue()

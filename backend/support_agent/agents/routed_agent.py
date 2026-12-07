@@ -65,6 +65,7 @@ from support_agent.agents.supervisor import (
 )
 from support_agent.agents.tools import Tool
 from support_agent.agents.triage import Department, Plan, TriageModel, TriageTurn, plan
+from support_agent.events import StepCallback, agent_label
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +327,7 @@ async def run_routed(
     today: date | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     thread_id: str | None = None,
+    on_step: StepCallback | None = None,
 ) -> AgentResult:
     """Triage one customer message, answer it in the right departments and have the
     supervisor check the reply. The result also carries the triage form, the plan, every
@@ -337,7 +339,11 @@ async def run_routed(
       checkpoint; only the step that was cut off runs again;
     - finished (the run ended, but its result was never stored): its result is returned
       as it is, without running anything.
-    Either way `result.resumed` is True."""
+    Either way `result.resumed` is True.
+
+    `on_step(agent, node)` (Step 5.3) is awaited each time a node finishes, at every level:
+    `("main", "triage")`, `("billing", "manager")`, `("billing/payments", "tools")`...
+    The worker publishes these as live updates."""
     if (checkpointer is None) != (thread_id is None):
         raise ValueError("give both a checkpointer and a thread id, or neither")
     graph = build_routed_graph(
@@ -370,10 +376,26 @@ async def run_routed(
         if saved.next:  # unfinished: continue it
             initial, resumed = None, True
         elif saved.values.get("result") is not None:  # finished: nothing left to run
-            final = saved.values
-            return finish(final, resumed=True, seconds=0.0)
+            return finish(saved.values, resumed=True, seconds=0.0)
     started = time.perf_counter()
-    final = await graph.ainvoke(initial, config, durability="sync" if checkpointer else None)
+    final: dict[str, Any] | None = None
+    # "updates": each node's output as it finishes, from subgraphs and the graphs run inside
+    # nodes too (subgraphs=True); "values": the whole state after each top-level step, the
+    # last of which is the final state.
+    async for namespace, mode, chunk in graph.astream(
+        initial,
+        config,
+        stream_mode=["updates", "values"],
+        subgraphs=True,
+        durability="sync" if checkpointer else None,
+    ):
+        if mode == "values" and not namespace:
+            final = chunk  # type: ignore[assignment]  # mode "values": a state dict
+        elif mode == "updates" and on_step is not None:
+            for node in chunk:
+                if not node.startswith("__"):  # skip LangGraph's own entries
+                    await on_step(agent_label(namespace), node)
+    assert final is not None
     return finish(final, resumed=resumed, seconds=time.perf_counter() - started)
 
 

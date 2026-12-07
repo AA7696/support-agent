@@ -16,6 +16,7 @@ from support_agent.auth.tokens import create_token
 from support_agent.config import settings
 from support_agent.db.models import User, UserRole
 from support_agent.db.session import all_tenants_session
+from support_agent.events import READ_BLOCK_MS, READ_TIMEOUT, RedisEvents
 
 from .conftest import PASSWORD, TEST_JWT_SECRET, Staff, login
 
@@ -231,5 +232,11 @@ async def test_api_refuses_to_start_without_a_proper_secret(
 
 async def test_api_starts_with_a_proper_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "jwt_secret", SecretStr(TEST_JWT_SECRET))
-    async with lifespan(FastAPI()):  # on exit it disposes the app's engine: harmless here
-        pass
+    app = FastAPI()
+    async with lifespan(app):  # on exit it disposes the app's engine: harmless here
+        # What the routes read: the checkpoints (5.2) and the live-update streams (5.3),
+        # whose socket outlasts the reads that wait for news.
+        assert app.state.checkpointer is not None
+        assert isinstance(app.state.events, RedisEvents)
+        timeout = app.state.events.redis.connection_pool.connection_kwargs["socket_timeout"]
+        assert timeout == READ_TIMEOUT > READ_BLOCK_MS / 1000

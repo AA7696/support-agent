@@ -3,7 +3,8 @@
 The store's URL and the reference to its token come from the tenant's row (D-030), so
 one worker can serve every tenant. The models and limits come from the settings, as in
 `support-agent-ask`. Every step is checkpointed under the run's thread (Step 5.2), so a
-run that was cut off continues where it stopped.
+run that was cut off continues where it stopped, and each finished node is reported to
+`on_step` for the live updates (Step 5.3).
 """
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -18,6 +19,7 @@ from support_agent.agents.supervisor import OpenAISupervisorModel
 from support_agent.agents.triage import OpenAITriageModel
 from support_agent.config import settings
 from support_agent.db.models import Tenant
+from support_agent.events import StepCallback
 
 
 class GraphRunner:
@@ -28,7 +30,9 @@ class GraphRunner:
         self.manager_model = OpenAIManagerModel(client, settings.openai_model)
         self.supervisor_model = OpenAISupervisorModel(client, settings.supervisor_model)
 
-    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult:
+    async def __call__(
+        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+    ) -> AgentResult:
         token = resolve_secret(tenant.store_api_token_ref)
         async with StoreClient(tenant.store_api_url, token) as store:
             return await run_routed(
@@ -44,4 +48,5 @@ class GraphRunner:
                 min_confidence=settings.triage_min_confidence,
                 checkpointer=self.checkpointer,
                 thread_id=thread_id,
+                on_step=on_step,
             )

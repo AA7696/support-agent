@@ -25,6 +25,7 @@ from support_agent.auth.tokens import MIN_SECRET_LENGTH, InvalidToken, TokenClai
 from support_agent.config import settings
 from support_agent.db.models import User
 from support_agent.db.session import SessionFactory, engine, tenant_session
+from support_agent.events import RedisEvents
 from support_agent.queue import JobQueue, default_queue
 
 
@@ -43,6 +44,15 @@ def get_checkpointer(request: Request) -> AsyncPostgresSaver:
 
 
 Checkpointer = Annotated[AsyncPostgresSaver, Depends(get_checkpointer)]
+
+
+def get_events(request: Request) -> RedisEvents:
+    """The conversations' live-update streams (Step 5.3), opened once by the lifespan."""
+    events: RedisEvents = request.app.state.events
+    return events
+
+
+Events = Annotated[RedisEvents, Depends(get_events)]
 
 
 def get_queue() -> JobQueue:

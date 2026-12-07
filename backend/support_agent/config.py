@@ -75,6 +75,13 @@ class Settings(BaseSettings):
     # is marked failed instead of queued again.
     sqs_max_receives: int = Field(default=3, ge=1)
 
+    # Live updates (D-009, Step 5.3): one Redis stream per conversation.
+    redis_url: str = "redis://127.0.0.1:6380/0"
+    events_max_length: int = Field(default=1000, ge=10)  # entries kept per stream, about
+    events_ttl_seconds: int = Field(
+        default=86400, ge=60
+    )  # a stream expires this long after its last event
+
     api_host: str = "127.0.0.1"
     # 8000 is taken on this machine (codebase-qa); 8001 is store_api.
     api_port: int = 8002

@@ -62,6 +62,7 @@ from support_agent.db.models import (
     UserRole,
 )
 from support_agent.db.session import all_tenants_session, tenant_session
+from support_agent.events import READ_TIMEOUT, RedisEvents
 
 
 @pytest.fixture(scope="session")
@@ -290,6 +291,24 @@ async def checkpointer(engine: AsyncEngine) -> AsyncIterator[AsyncPostgresSaver]
     and the database is wiped at the start of each test session."""
     async with open_checkpointer(database_url_for_tests(), max_size=2) as saver:
         yield saver
+
+
+def redis_url_for_tests() -> str:
+    """The dev Redis, database 15 instead of 0: test streams never sit beside real ones."""
+    base = settings.redis_url.rsplit("/", 1)[0]
+    return f"{base}/15"
+
+
+@pytest.fixture
+async def redis_events() -> AsyncIterator[RedisEvents]:
+    """The real Redis streams (Step 5.3), on database 15. Every test's tenant and
+    conversation ids are new, so the stream keys never collide; they expire on their own."""
+    events = RedisEvents.from_settings(redis_url_for_tests(), socket_timeout=READ_TIMEOUT)
+    if not await events.is_reachable():
+        await events.aclose()
+        pytest.exit("Redis not reachable; run `docker compose up -d` first.")
+    yield events
+    await events.aclose()
 
 
 async def login(client: AsyncClient, user: User) -> dict[str, str]:

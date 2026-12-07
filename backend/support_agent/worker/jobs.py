@@ -20,13 +20,17 @@ Why each step is safe to repeat:
   run that was cut off (abandoned, or queued again after a failure) continues from its
   last checkpoint instead of starting over. Only the interrupted step runs again.
 
+- **Live updates** (Step 5.3): the run's status, each finished node and the reply are
+  published to the conversation's Redis stream, each after the database has it. Best
+  effort: a publish that fails is logged and skipped, never a reason to fail the run.
+
 No database transaction stays open while the agents run (about a minute): the claim and
 the save each use their own short session.
 """
 
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Literal, Protocol
 
@@ -46,6 +50,14 @@ from support_agent.db.models import (
     Tenant,
 )
 from support_agent.db.session import tenant_session
+from support_agent.events import (
+    EventPublisher,
+    NoEvents,
+    ReplyEvent,
+    RunEvent,
+    StepCallback,
+    StepEvent,
+)
 from support_agent.queue import JobQueue, Received
 
 logger = logging.getLogger(__name__)
@@ -65,10 +77,13 @@ MAX_ERROR_LENGTH = 2000
 
 class AgentRunner(Protocol):
     """Answers one customer message for a tenant, saving its progress under `thread_id`
-    (Step 5.2). The real one runs the triage graph against the tenant's store
-    (worker/runner.py); tests pass a fake."""
+    (Step 5.2) and awaiting `on_step(agent, node)` as each node finishes (Step 5.3). The
+    real one runs the triage graph against the tenant's store (worker/runner.py); tests
+    pass a fake."""
 
-    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult: ...
+    async def __call__(
+        self, question: str, tenant: Tenant, thread_id: str, on_step: StepCallback
+    ) -> AgentResult: ...
 
 
 @dataclass(frozen=True)
@@ -87,6 +102,7 @@ class JobHandler:
     # A "running" run older than this is taken as abandoned: half the visibility timeout,
     # so a redelivered job (which appears only after the whole timeout) always finds it so.
     stale_after: timedelta
+    events: EventPublisher = field(default_factory=NoEvents)
 
     async def handle(self, received: Received) -> Outcome:
         job = received.job
@@ -100,12 +116,22 @@ class JobHandler:
             logger.info("Run %s: %s", job.agent_run_id, claim)
             return claim
         assert isinstance(claim, Claimed)
+        tenant_id, run_id, conversation_id = job.tenant_id, job.agent_run_id, claim.conversation_id
+
+        async def publish(event: RunEvent | StepEvent | ReplyEvent) -> None:
+            await self.events.publish(tenant_id, conversation_id, event)
+
+        async def on_step(agent: str, node: str) -> None:
+            await publish(StepEvent(run_id=run_id, agent=agent, node=node))
+
+        await publish(RunEvent(run_id=run_id, status="started"))
         try:
             thread_id = thread_id_for(job.tenant_id, job.agent_run_id)
-            result = await self.run_agents(claim.question, claim.tenant, thread_id)
+            result = await self.run_agents(claim.question, claim.tenant, thread_id, on_step)
         except Exception as exc:
             last = received.receive_count >= self.max_receives
             await self.record_failure(job.tenant_id, job.agent_run_id, exc, last=last)
+            await publish(RunEvent(run_id=run_id, status="failed" if last else "will_retry"))
             logger.exception(
                 "Run %s failed (receive %d of %d)",
                 job.agent_run_id,
@@ -113,7 +139,11 @@ class JobHandler:
                 self.max_receives,
             )
             return "failed" if last else "will_retry"
-        saved = await self.save(job.tenant_id, job.agent_run_id, result)
+        saved, message_id = await self.save(job.tenant_id, job.agent_run_id, result)
+        if message_id is not None:  # saved by this worker, so announced by it
+            await publish(ReplyEvent(run_id=run_id, message_id=message_id, content=result.answer))
+            status = "answered" if result.stop_reason == "answered" else "handed_over"
+            await publish(RunEvent(run_id=run_id, status=status, resumed=result.resumed))
         await self.queue.delete(received.receipt_handle)
         logger.info("Run %s: %s (%s)", job.agent_run_id, saved, result.stop_reason)
         return saved
@@ -149,19 +179,21 @@ class JobHandler:
             await session.commit()
             return Claimed(trigger.content, tenant, run.conversation_id)
 
-    async def save(self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult) -> Outcome:
-        """The reply, the run's result and the conversation's status, all or nothing."""
+    async def save(
+        self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult
+    ) -> tuple[Outcome, uuid.UUID | None]:
+        """The reply, the run's result and the conversation's status, all or nothing.
+        Returns the outcome and the reply's id (None if another worker saved first)."""
         async with tenant_session(tenant_id, factory=self.sessions) as session:
             run = await session.get_one(AgentRun, run_id)
             conversation = await session.get_one(Conversation, run.conversation_id)
-            session.add(
-                Message(
-                    conversation_id=conversation.id,
-                    sender=MessageSender.AI,
-                    content=result.answer,
-                    agent_run_id=run.id,
-                )
+            reply = Message(
+                conversation_id=conversation.id,
+                sender=MessageSender.AI,
+                content=result.answer,
+                agent_run_id=run.id,
             )
+            session.add(reply)
             run.status = AgentRunStatus.SUCCEEDED
             run.finished_at = func.now()
             run.error = None
@@ -177,8 +209,8 @@ class JobHandler:
                 # The unique reply per run: another worker finished this run first.
                 await session.rollback()
                 logger.warning("Run %s already has a reply; this one is dropped", run_id)
-                return "already_done"
-        return "answered"
+                return "already_done", None
+        return "answered", reply.id
 
     async def record_failure(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, exc: Exception, *, last: bool

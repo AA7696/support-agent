@@ -12,6 +12,7 @@ from support_agent.api.errors import register_error_handlers
 from support_agent.checkpoints import open_checkpointer
 from support_agent.config import settings
 from support_agent.db.session import engine
+from support_agent.events import READ_TIMEOUT, RedisEvents
 
 
 @asynccontextmanager
@@ -19,9 +20,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Refuse to start without a proper signing secret, rather than fail on the first login.
     jwt_secret()
     # The agent runs' saved state, read by GET /conversations/{id}/steps (Step 5.2).
-    async with open_checkpointer(max_size=2) as saver:
-        app.state.checkpointer = saver
-        yield
+    # The live-update streams, read by GET /conversations/{id}/events (Step 5.3). Its socket
+    # timeout outlasts the XREADs that wait for news.
+    events = RedisEvents.from_settings(socket_timeout=READ_TIMEOUT)
+    try:
+        async with open_checkpointer(max_size=2) as saver:
+            app.state.checkpointer = saver
+            app.state.events = events
+            yield
+    finally:
+        await events.aclose()
     await engine.dispose()  # close pooled connections cleanly on shutdown
 
 

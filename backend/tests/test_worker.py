@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -15,10 +16,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from support_agent.agents.hand_loop import AgentResult
 from support_agent.config import settings
+from support_agent.events import RedisEvents
 from support_agent.queue import Job, Received
 from support_agent.worker import main as worker
 from support_agent.worker.jobs import JobHandler
-from tests.conftest import database_url_for_tests
+from tests.conftest import database_url_for_tests, redis_url_for_tests
 from tests.fake_queue import FakeQueue
 
 pytestmark = pytest.mark.anyio
@@ -76,6 +78,8 @@ def test_the_worker_serves_until_stopped(
         assert handler.max_receives == settings.sqs_max_receives
         assert handler.stale_after == timedelta(seconds=settings.sqs_visibility_timeout / 2)
         assert handler.run_agents.checkpointer == "the saver"  # type: ignore[attr-defined]
+        # Live updates go to the Redis named in the settings (Step 5.3); here, nowhere.
+        assert isinstance(handler.events, RedisEvents)
 
     @asynccontextmanager
     async def fake_checkpointer() -> AsyncIterator[str]:
@@ -91,11 +95,24 @@ def test_the_worker_serves_until_stopped(
     monkeypatch.setattr(worker, "serve", serve_once)
     monkeypatch.setattr(worker, "stop_on_signals", lambda stop: None)
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:1/0")  # nothing there
     with pytest.raises(SystemExit) as exit_info:
         worker.main()
-    assert exit_info.value.code == 0
-    out = capsys.readouterr().out
-    assert "waiting for jobs on" in out and "stopped." in out
+    assert exit_info.value.code == 0  # Redis being down doesn't stop the worker...
+    captured = capsys.readouterr()
+    assert "waiting for jobs on" in captured.out and "stopped." in captured.out
+    # ...it only warns that nobody will see the runs live.
+    assert "Redis at redis://127.0.0.1:1/0 is unreachable" in captured.err
+    assert "without live updates" in captured.err
+
+
+async def test_no_warning_when_redis_answers(capsys: pytest.CaptureFixture[str]) -> None:
+    events = RedisEvents.from_settings(redis_url_for_tests())
+    try:
+        await worker.redis_warning(events)
+    finally:
+        await events.aclose()
+    assert capsys.readouterr().err == ""
 
 
 # --- The loop ---------------------------------------------------------------------------
@@ -201,7 +218,9 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
         slug="s", name="S", store_api_url="http://s.store", store_api_token_ref="S_TOKEN"
     )
     async with AsyncOpenAI(api_key="sk-test") as client:
-        result = await runner.GraphRunner(client, "the saver")("Where?", tenant, "thread-1")  # type: ignore[arg-type]
+        on_step = AsyncMock()
+        graph_runner = runner.GraphRunner(client, "the saver")  # type: ignore[arg-type]
+        result = await graph_runner("Where?", tenant, "thread-1", on_step)
 
     assert result.answer == "ok"
     assert seen["question"] == "Where?"
@@ -217,6 +236,7 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
     )
     assert seen["supervisor_model"].model == settings.supervisor_model
     assert (seen["checkpointer"], seen["thread_id"]) == ("the saver", "thread-1")
+    assert seen["on_step"] is on_step  # the live updates (Step 5.3)
 
 
 def test_the_worker_refuses_to_start_when_checkpoint_tables_are_behind(

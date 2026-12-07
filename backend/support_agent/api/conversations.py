@@ -5,15 +5,17 @@ token's tenant, so another tenant's conversation simply doesn't exist for this r
 """
 
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from support_agent.api.deps import Checkpointer, TenantDb, require
+from support_agent.api.deps import Checkpointer, Events, TenantDb, require
 from support_agent.api.errors import NotFound
 from support_agent.auth.permissions import Permission
 from support_agent.checkpoints import thread_id_for
@@ -24,6 +26,7 @@ from support_agent.db.models import (
     MessageSender,
     User,
 )
+from support_agent.events import agent_label, stream_key_for
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -135,12 +138,6 @@ class StepOut(BaseModel):
 INTERNAL = ("branch:to:", "__")  # LangGraph's own channels, not our state keys
 
 
-def agent_label(namespace: str) -> str:
-    """`billing:<task id>|payments:<task id>` -> `billing/payments`; `` -> `main`."""
-    names = [part.split(":")[0] for part in namespace.split("|") if part]
-    return "/".join(names) or "main"
-
-
 @router.get(
     "/{conversation_id}/steps",
     responses={401: {"description": "Not logged in"}, 404: {"description": "No such conversation"}},
@@ -178,3 +175,52 @@ async def list_steps(
                 )
             )
     return steps
+
+
+RETRY_MS = 3000  # tells the browser to reconnect 3 s after the connection drops
+
+
+async def conversation_stream(conversation_id: uuid.UUID, _: CanRead, db: TenantDb) -> str:
+    """The conversation's event stream key, once it is known to be this tenant's (404
+    otherwise, before any stream starts). The session is released straight away: the
+    stream can stay open for hours, and must not hold a database connection meanwhile."""
+    tenant_id = await db.scalar(
+        select(Conversation.tenant_id).where(Conversation.id == conversation_id)
+    )
+    if tenant_id is None:
+        raise NotFound("conversation_not_found", f"No conversation {conversation_id}")
+    await db.close()
+    return stream_key_for(tenant_id, conversation_id)
+
+
+@router.get(
+    "/{conversation_id}/events",
+    response_class=EventSourceResponse,
+    responses={401: {"description": "Not logged in"}, 404: {"description": "No such conversation"}},
+)
+async def stream_events(
+    key: Annotated[str, Depends(conversation_stream)],
+    events: Events,
+    last_event_id: Annotated[
+        str | None,
+        Header(
+            pattern=r"^\d+-\d+$",
+            description="Sent by the browser when it reconnects: the last event id it saw",
+        ),
+    ] = None,
+) -> AsyncIterator[ServerSentEvent]:
+    """The conversation's live updates as Server-Sent Events (Step 5.3), until the client
+    disconnects. `event` is `run`, `step` or `reply`; `data` is the event as JSON; `id` is
+    its Redis stream id.
+
+    - New connection: every event still kept (about a day), then live ones.
+    - Reconnect with `Last-Event-ID`: only the events after that id, so none are missed
+      or repeated.
+    - A `: ping` comment every 15 s while nothing happens keeps proxies from closing it.
+    """
+    yield ServerSentEvent(retry=RETRY_MS)
+    after = last_event_id or "0"
+    while True:
+        for entry_id, event in await events.read(key, after):
+            yield ServerSentEvent(id=entry_id, event=event.type, data=event)
+            after = entry_id

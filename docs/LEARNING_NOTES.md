@@ -811,3 +811,44 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 8. The library has its own migrations. How does this project keep Alembic in charge, and how does the worker notice if the library needs more?
 9. What does the worker do with a run whose thread already holds a finished result, and why?
 10. The step that was cut off runs again from its start. Why does that matter for Phase 6's refunds?
+
+## Step 5.3: Redis Streams and SSE
+
+**What was built:** staff can watch a conversation live. While the worker runs the agents, every finished step, the reply and the run's status are pushed over an HTTP connection that stays open, and a client that drops off picks up exactly where it left off.
+
+**Pub/sub between processes.** The worker and the api never talk directly; Redis sits between them. The worker *publishes* ("billing's manager finished"), the api *subscribes* and passes it on. Either can restart, or run as several copies, without the other knowing.
+
+**Pub/sub vs Streams.** Redis has two ways to do that:
+- **Pub/sub** (`PUBLISH`/`SUBSCRIBE`) is fire-and-forget: a listener that wasn't connected at that moment never gets the message.
+- **Streams** (`XADD`/`XREAD`) are an append-only log: every entry gets an ordered id like `1796652944938-0`, and a reader asks for "everything after id X".
+
+Catching up after a reconnect needs the second, so the roadmap's "pub/sub" became Streams (D-037 replaces D-009). One stream per conversation, capped at about 1,000 entries and expiring a day after its last event.
+
+**Server-Sent Events.** A normal HTTP response that never ends (`text/event-stream`), made of blocks of `event:`, `data:` and `id:` lines separated by blank lines. It is one-way, server to browser, which is all live updates need. The browser's `EventSource` reconnects by itself and sends the last id it saw in a `Last-Event-ID` header. So the stream's entry id *is* the SSE id, and catching up is just `XREAD` after the header's id.
+
+**Heartbeats.** Proxies and load balancers close connections that stay silent too long (an AWS ALB after 60 s). A comment line (`: ping`) every 15 s, sent by FastAPI's built-in SSE when nothing else has been sent, keeps the connection alive and tells the client the server is still there. `retry: 3000` tells the browser how long to wait before reconnecting.
+
+**SSE vs WebSockets vs polling.**
+- **Polling:** simple, but laggy or wasteful.
+- **WebSockets:** two-way, with their own protocol and no automatic reconnect.
+- **SSE:** plain HTTP, reconnect and resume built in, but one-way. The browser's `EventSource` also can't send an `Authorization` header (open question O-8).
+
+**Getting steps out of LangGraph.** `ainvoke` only returns at the end. `astream(stream_mode="updates", subgraphs=True)` gives each node's output as it finishes, from subgraphs and from graphs run inside nodes too, with a namespace saying where (`("billing:…", "payments:…")` → `billing/payments`). Adding the "values" mode gives the whole state after each top-level step, the last of which is the final state. The graph reports through a callback, so it knows nothing about Redis.
+
+**Best effort.** Live updates are a convenience; the database is the truth. A publish that fails is logged once, publishing pauses for 30 s (so a dead Redis doesn't add a timeout to every step), and the run carries on. The order matters too: the reply event goes out only after the reply is committed, so a client reacting to it finds it in the database.
+
+**Long-lived requests and resources.** A stream can stay open for hours. Anything the request holds, it holds that long: FastAPI keeps request-scoped dependencies open until the response ends. So the endpoint checks the conversation in a dependency and releases the database session at once; only a Redis connection stays busy, waiting in `XREAD`. Its socket timeout must be longer than the `XREAD` wait, or every quiet stream would end in a timeout error.
+
+**Testing streams.** The usual test transport collects the whole response first, which never happens with an endless stream, so those tests start a real uvicorn server on a free port. Ping timing is shortened in the test by patching FastAPI's interval. Breaking the code on purpose (a key without the tenant, ignoring `Last-Event-ID`, a publish that raises, no pause after a failure, announcing a lost save, top-level steps only, the runner dropping the callback) made the matching tests fail every time.
+
+### Test yourself
+1. Why can't plain Redis pub/sub give a reconnecting client the events it missed? What do Streams do differently?
+2. What does the browser send when an SSE connection drops and comes back, and what does the server do with it?
+3. Why does an idle SSE connection need a heartbeat, and what does it look like on the wire?
+4. When would you pick WebSockets over SSE? When would polling be good enough?
+5. Why is the stream key named with the tenant, and why one stream per conversation rather than per run?
+6. What do `stream_mode="updates"` and `subgraphs=True` each add, and how does `run_routed` still get the final state?
+7. Why is publishing "best effort", and why does it pause after a failure instead of trying on every step?
+8. Why is the reply event published only after the save commits?
+9. Why does the events endpoint release its database session before streaming, and why must the Redis reader's socket timeout be longer than its `XREAD` wait?
+10. Why can't the tests use `ASGITransport` for the stream, and what do they do instead?

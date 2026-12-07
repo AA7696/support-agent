@@ -26,6 +26,7 @@ from support_agent.checkpoints import missing_migrations, open_checkpointer
 from support_agent.config import settings
 from support_agent.db.health import database_is_reachable
 from support_agent.db.session import SessionFactory, engine
+from support_agent.events import RedisEvents
 from support_agent.queue import JobQueue, SqsQueue, default_queue
 from support_agent.worker.jobs import JobHandler
 from support_agent.worker.runner import GraphRunner
@@ -57,6 +58,18 @@ async def checkpoint_problems(saver: AsyncPostgresSaver) -> list[str]:
             f"the checkpoint tables lack {missing} migration(s): run `uv run alembic upgrade head`"
         ]
     return []
+
+
+async def redis_warning(events: RedisEvents) -> None:
+    """Redis carries only live updates (Step 5.3), so the worker starts without it: the
+    replies are still saved, nobody watching sees them arrive live."""
+    if not await events.is_reachable():
+        print(
+            f"Worker: warning: Redis at {settings.redis_url} is unreachable; "
+            "runs go on, but without live updates",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 async def serve(handler: JobHandler, queue: JobQueue, stop: asyncio.Event) -> None:
@@ -93,6 +106,7 @@ def stop_on_signals(stop: asyncio.Event) -> None:
 
 async def run() -> int:
     queue = default_queue()
+    events = RedisEvents.from_settings()
     try:
         problems = await startup_check(queue)
         if problems:
@@ -104,12 +118,14 @@ async def run() -> int:
         ):
             if problems := await checkpoint_problems(saver):
                 return report(problems)
+            await redis_warning(events)
             handler = JobHandler(
                 queue=queue,
                 sessions=SessionFactory,
                 run_agents=GraphRunner(client, saver),
                 max_receives=settings.sqs_max_receives,
                 stale_after=timedelta(seconds=settings.sqs_visibility_timeout / 2),
+                events=events,
             )
             stop = asyncio.Event()
             stop_on_signals(stop)
@@ -118,6 +134,7 @@ async def run() -> int:
         print("Worker: stopped.")
         return 0
     finally:
+        await events.aclose()
         await engine.dispose()
 
 

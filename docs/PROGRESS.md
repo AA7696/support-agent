@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Step 5.3: Redis pub/sub and SSE** ⏳. Next up: the worker publishes each agent step to Redis, and the api streams it to the browser over Server-Sent Events as it happens.
+**Step 6.1: Policy engine** ⏳. Next up: every tool call passes through a policy check in code before it runs: allowed tools per agent, refund limits, refund windows, actions that always need approval.
 
 ## Planning (finished 2026-12-04)
 
@@ -46,7 +46,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | | 4.4 Supervisor (gpt-5-mini judge after `merge`, grounded in every tool result; a `Verdict` form approve/retry/escalate with problems by check and department; a retry re-runs only the departments at fault with the critique, or only the merge; capped at 2 retries, then `review_limit`; fails closed; rounds in the trace, 302 offline tests + 9 live/store) | ✅ | 2026-12-07 |
 | 5. Async and live updates | 5.1 SQS queue and worker process (`POST /public/{slug}/messages` saves the message and a queued run, commits, sends an ids-only job with boto3 and returns 202; `support-worker` long-polls, claims the run with a compare-and-set, runs the triage graph against the tenant's store, saves one reply per run (unique `messages.agent_run_id`, new migration) and deletes the job; failures are delivered again, the 3rd failure marks the run failed and the job lands in the DLQ; graceful Ctrl+C; 343 offline tests incl. 4 on the real ElasticMQ, end-to-end live run in 26 s) | ✅ | 2026-12-07 |
 | | 5.2 Saving agent state to Postgres (`AsyncPostgresSaver` on a psycopg pool; one thread per run, `tenant:{t}:run:{r}`; the library's tables made by an Alembic migration; allowlisted serializer, OpenAI items stored as dicts; `durability="sync"`; the worker resumes a reclaimed run from its last checkpoint and counts it in `agent_runs.resumes`; `GET /conversations/{id}/steps`; 359 offline tests; live: worker killed mid-run, a second worker resumed it without rerunning triage) | ✅ | 2026-12-07 |
-| | 5.3 Redis pub/sub and SSE | ⏳ | |
+| | 5.3 Redis Streams and SSE (one Redis stream per conversation instead of pub/sub, so reconnects catch up; the worker publishes `run`, `step` and `reply` events, best effort; `run_routed` streams with `astream(updates, subgraphs)` and an `on_step` callback; `GET /conversations/{id}/events` with FastAPI's built-in SSE, `Last-Event-ID` replay, 15 s pings, no database connection held; 378 offline tests incl. real Redis and a real uvicorn server; live: steps seen as they happened, a reconnect lost and repeated nothing, an idle stream stayed open 76 s) | ✅ | 2026-12-07 |
 | 6. Safety | 6.1 Policy engine | ⏳ | |
 | | 6.2 Human approval with pause and resume | ⏳ | |
 | | 6.3 Identity checks and prompt-injection defences | ⏳ | |
