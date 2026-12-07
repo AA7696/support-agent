@@ -9,15 +9,19 @@ from fastapi import FastAPI
 from support_agent.api import auth, conversations, health, messages
 from support_agent.api.deps import jwt_secret
 from support_agent.api.errors import register_error_handlers
+from support_agent.checkpoints import open_checkpointer
 from support_agent.config import settings
 from support_agent.db.session import engine
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Refuse to start without a proper signing secret, rather than fail on the first login.
     jwt_secret()
-    yield
+    # The agent runs' saved state, read by GET /conversations/{id}/steps (Step 5.2).
+    async with open_checkpointer(max_size=2) as saver:
+        app.state.checkpointer = saver
+        yield
     await engine.dispose()  # close pooled connections cleanly on shutdown
 
 

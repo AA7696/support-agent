@@ -16,6 +16,9 @@ Why each step is safe to repeat:
   same run, the second commit fails and nothing is doubled.
 - **Delete** comes last. A crash before it only means the job comes back, finds the run
   finished, and is deleted then.
+- **Resume** (Step 5.2): the agents save each step under the run's thread, so a claimed
+  run that was cut off (abandoned, or queued again after a failure) continues from its
+  last checkpoint instead of starting over. Only the interrupted step runs again.
 
 No database transaction stays open while the agents run (about a minute): the claim and
 the save each use their own short session.
@@ -32,6 +35,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from support_agent.agents.hand_loop import AgentResult
+from support_agent.checkpoints import thread_id_for
 from support_agent.db.models import (
     AgentRun,
     AgentRunStatus,
@@ -60,10 +64,11 @@ MAX_ERROR_LENGTH = 2000
 
 
 class AgentRunner(Protocol):
-    """Answers one customer message for a tenant. The real one runs the triage graph
-    against the tenant's store (worker/runner.py); tests pass a fake."""
+    """Answers one customer message for a tenant, saving its progress under `thread_id`
+    (Step 5.2). The real one runs the triage graph against the tenant's store
+    (worker/runner.py); tests pass a fake."""
 
-    async def __call__(self, question: str, tenant: Tenant) -> AgentResult: ...
+    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult: ...
 
 
 @dataclass(frozen=True)
@@ -96,7 +101,8 @@ class JobHandler:
             return claim
         assert isinstance(claim, Claimed)
         try:
-            result = await self.run_agents(claim.question, claim.tenant)
+            thread_id = thread_id_for(job.tenant_id, job.agent_run_id)
+            result = await self.run_agents(claim.question, claim.tenant, thread_id)
         except Exception as exc:
             last = received.receive_count >= self.max_receives
             await self.record_failure(job.tenant_id, job.agent_run_id, exc, last=last)
@@ -160,6 +166,8 @@ class JobHandler:
             run.finished_at = func.now()
             run.error = None
             run.input_tokens, run.output_tokens = result.input_tokens, result.output_tokens
+            if result.resumed:
+                run.resumes += 1
             conversation.last_message_at = func.now()
             if result.stop_reason != "answered":  # the agents handed over: a person takes it
                 conversation.status = ConversationStatus.HUMAN_HANDLING

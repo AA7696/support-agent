@@ -14,8 +14,9 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from datetime import timedelta
 from typing import Annotated, Any
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from support_agent.api.errors import Forbidden, NotAuthenticated
@@ -33,6 +34,15 @@ def get_engine() -> AsyncEngine:
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
     return SessionFactory
+
+
+def get_checkpointer(request: Request) -> AsyncPostgresSaver:
+    """The agent runs' saved state (Step 5.2), opened once by the app's lifespan."""
+    saver: AsyncPostgresSaver = request.app.state.checkpointer
+    return saver
+
+
+Checkpointer = Annotated[AsyncPostgresSaver, Depends(get_checkpointer)]
 
 
 def get_queue() -> JobQueue:

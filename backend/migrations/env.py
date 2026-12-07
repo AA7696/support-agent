@@ -11,6 +11,7 @@ from typing import Any
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from support_agent.checkpoints import CHECKPOINT_TABLES
 from support_agent.config import settings
 from support_agent.db import models  # noqa: F401  (registers every table on Base.metadata)
 from support_agent.db.base import Base
@@ -31,9 +32,19 @@ def database_url() -> str:
     return str(url)
 
 
+def include_object(
+    obj: Any, name: str | None, type_: str, reflected: bool, compare_to: Any
+) -> bool:
+    """Leave LangGraph's checkpoint tables alone (Step 5.2): the checkpointer library owns
+    them and they aren't in our models, so autogenerate would otherwise drop them."""
+    table = name if type_ == "table" else getattr(getattr(obj, "table", None), "name", None)
+    return table not in CHECKPOINT_TABLES
+
+
 def configure(**kwargs: Any) -> None:
     context.configure(
         target_metadata=target_metadata,
+        include_object=include_object,
         # Also notice changed column types and server defaults, not only new/removed columns.
         compare_type=True,
         compare_server_default=True,

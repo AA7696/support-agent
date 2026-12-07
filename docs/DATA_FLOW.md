@@ -6,13 +6,13 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 5.1 (SQS queue and worker process), 2026-12-07.
+**Last updated:** after Step 5.2 (saving agent state to Postgres), 2026-12-07.
 
 ---
 
 ## 1. The whole system today
 
-A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
+A customer message now goes in through support-api, waits on the queue and is answered by support-worker, which saves the reply where staff can read it. While the graph runs, every step is saved as a checkpoint in Postgres, so a run cut off by a crash carries on where it stopped, and staff can list the steps. `support-agent-ask` still runs the same agent graph straight from the terminal, for trying things out.
 
 ```mermaid
 flowchart LR
@@ -41,6 +41,7 @@ flowchart LR
 
     subgraph pg["Postgres 17 + pgvector (Docker)"]
         supportdb[("support DB<br/>tenants, users, conversations,<br/>messages, agent_runs … (tenant-scoped)")]
+        ckpt[("checkpoint tables (same DB)<br/>checkpoints, checkpoint_writes …<br/>thread = tenant + run")]
         storedb[("store DB<br/>customers, orders,<br/>payments, shipments …")]
     end
 
@@ -53,11 +54,13 @@ flowchart LR
     worker -->|"claim run · save reply"| supportdb
     worker --> agentgraph
     dev -->|question| cli --> agentgraph
+    agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
     agentgraph <-->|triage, manager, worker,<br/>merge, supervisor calls| openai
     agentgraph --> tools --> client
     client -->|"GET /orders/{n}<br/>/shipments · /payments"| sapi --> storedb
 
-    staff -->|"POST /auth/login<br/>GET /conversations"| api
+    staff -->|"POST /auth/login<br/>GET /conversations<br/>GET /conversations/{id}/steps"| api
+    api -->|"list a run's checkpoints"| ckpt
     api -.->|"live updates (5.3)"| redis
 
     classDef idle fill:#eee,stroke:#999,color:#777
@@ -84,11 +87,13 @@ sequenceDiagram
     Q-->>W: job (hidden from others for 300 s)
     W->>DB: claim: UPDATE … SET running WHERE queued (or abandoned)
     Note over W,DB: not claimed: already finished → delete the job; another worker on it → leave it
-    W->>G: run_routed(message, tenant's store tools)
+    W->>G: run_routed(message, tenant's store tools, thread tenant:{t}:run:{r})
+    Note over G: reads the thread first: nothing saved → start with the message;<br/>pending nodes → resume from the last checkpoint (resumes + 1);<br/>finished → return the saved result
+    G->>DB: checkpoint after every step (durability sync)
     G-->>W: AgentResult
     W->>DB: reply (unique per run) + run succeeded + conversation status: one commit
     W->>Q: delete the job
-    Note over W,Q: the graph raises → no delete: delivered again after 300 s;<br/>3rd receive fails → run failed, conversation to a person, job → agent-runs-dlq
+    Note over W,Q: the graph raises → no delete: delivered again after 300 s;<br/>3rd receive fails → run failed, conversation to a person, job → agent-runs-dlq;<br/>worker killed → job back after 300 s, the next worker reclaims the run and resumes it
 ```
 
 While a person handles the conversation (`human_handling`, `needs_approval`), the message is saved but no run is queued.
@@ -202,7 +207,7 @@ flowchart LR
     pol -.->|"risky action (6.2)"| human["human approval<br/>dashboard (7.3)"]
     agents -->|tools| store["store-api"]
     wk -->|"reply, run status"| pg[("Postgres")]
-    wk -.->|"checkpoints (5.2)"| pg
+    wk -->|checkpoints| pg
     wk -.->|"events (5.3)"| redis["Redis pub/sub"]
     redis -.->|"SSE (5.3)"| dash["Dashboard / widget"]
 ```
@@ -216,3 +221,4 @@ flowchart LR
 | 4.3 | Doc created. Triage now splits a message into parts; `Send` fans out to Orders and Billing in parallel; `merge` joins the replies. |
 | 4.4 | `merge` now writes a draft that the `supervisor` checks against the tool results. Approve ends the run; a retry sends the departments at fault (or only the merge) round again with feedback, at most twice; otherwise a hand-over. §6's supervisor arrows are now built. |
 | 5.1 | The two halves are joined. `POST /public/{slug}/messages` saves the message and a queued run, then sends a job (ids only) to SQS and returns 202. `support-worker` long-polls, claims the run, runs the graph, saves the reply (one per run) and deletes the job; failures are delivered again and end in the DLQ after 3 receives. New §2; old §2–§6 renumbered §3–§7; §7's queue and worker arrows are now built. |
+| 5.2 | The graph now saves a checkpoint after every step in Postgres, under one thread per run (`tenant:{t}:run:{r}`). A worker that reclaims an abandoned run resumes it from the last checkpoint instead of starting over. Staff can list a conversation's steps with `GET /conversations/{id}/steps`. §1 gains the checkpoint tables, §2 shows the resume, and §7's checkpoint arrow is now built. |

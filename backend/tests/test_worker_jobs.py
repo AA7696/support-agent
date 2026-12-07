@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select
 
 from support_agent.agents.hand_loop import HANDOVER_REPLY, AgentResult
+from support_agent.checkpoints import thread_id_for
 from support_agent.db.models import (
     AgentRun,
     AgentRunStatus,
@@ -32,9 +33,11 @@ class FakeAgents:
     def __init__(self, *results: AgentResult | Exception):
         self.results = list(results)
         self.calls: list[tuple[str, str]] = []
+        self.thread_ids: list[str] = []
 
-    async def __call__(self, question: str, tenant: Tenant) -> AgentResult:
+    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult:
         self.calls.append((question, tenant.slug))
+        self.thread_ids.append(thread_id)
         result = self.results.pop(0)
         if isinstance(result, Exception):
             raise result
@@ -102,6 +105,8 @@ async def test_a_job_is_answered_saved_and_deleted(setup: Setup) -> None:
     assert await setup.handler(agents).handle(received) == "answered"
 
     assert agents.calls == [("Where is my shop-a order?", "shop-a")]  # the trigger, its tenant
+    # Its progress is saved under the run's own thread, named with the tenant (Step 5.2).
+    assert agents.thread_ids == [thread_id_for(setup.job.tenant_id, setup.job.agent_run_id)]
     [reply] = await setup.replies()
     assert (reply.content, reply.agent_run_id) == ("It arrives tomorrow.", setup.job.agent_run_id)
     run = await setup.run()
@@ -118,6 +123,12 @@ async def test_the_runs_tokens_are_saved(setup: Setup) -> None:
     await setup.handler(FakeAgents(result)).handle(setup.queue.deliver(setup.job))
     run = await setup.run()
     assert (run.input_tokens, run.output_tokens) == (120, 30)
+
+
+async def test_a_resumed_run_is_counted(setup: Setup) -> None:
+    result = AgentResult("Done after all.", "answered", resumed=True)
+    await setup.handler(FakeAgents(result)).handle(setup.queue.deliver(setup.job))
+    assert (await setup.run()).resumes == 1
 
 
 async def test_a_hand_over_sends_the_reply_and_passes_the_conversation_to_a_person(

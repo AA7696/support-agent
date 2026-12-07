@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -175,6 +176,10 @@ class AgentRun(UUIDPrimaryKey, CreatedAt, TenantScoped, Base):
     output_tokens: Mapped[int] = mapped_column(default=0)
     cost_micro_usd: Mapped[int] = mapped_column(default=0)
     error: Mapped[str | None] = mapped_column(Text)
+    # Times the run continued from its last checkpoint instead of starting over (Step 5.2):
+    # after a worker died mid-run, or after a failed attempt. A server default, so the
+    # migration could add it to existing rows.
+    resumes: Mapped[int] = mapped_column(default=0, server_default=text("0"))
 
     conversation: Mapped[Conversation] = relationship(back_populates="agent_runs")
     tool_calls: Mapped[list["ToolCall"]] = relationship(

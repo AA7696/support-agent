@@ -2,9 +2,11 @@
 
 The store's URL and the reference to its token come from the tenant's row (D-030), so
 one worker can serve every tenant. The models and limits come from the settings, as in
-`support-agent-ask`.
+`support-agent-ask`. Every step is checkpointed under the run's thread (Step 5.2), so a
+run that was cut off continues where it stopped.
 """
 
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from openai import AsyncOpenAI
 
 from support_agent.agents.hand_loop import AgentResult, OpenAIModel
@@ -19,13 +21,14 @@ from support_agent.db.models import Tenant
 
 
 class GraphRunner:
-    def __init__(self, client: AsyncOpenAI):
+    def __init__(self, client: AsyncOpenAI, checkpointer: AsyncPostgresSaver):
+        self.checkpointer = checkpointer
         self.model = OpenAIModel(client, settings.openai_model)
         self.triage_model = OpenAITriageModel(client, settings.triage_model)
         self.manager_model = OpenAIManagerModel(client, settings.openai_model)
         self.supervisor_model = OpenAISupervisorModel(client, settings.supervisor_model)
 
-    async def __call__(self, question: str, tenant: Tenant) -> AgentResult:
+    async def __call__(self, question: str, tenant: Tenant, thread_id: str) -> AgentResult:
         token = resolve_secret(tenant.store_api_token_ref)
         async with StoreClient(tenant.store_api_url, token) as store:
             return await run_routed(
@@ -39,4 +42,6 @@ class GraphRunner:
                 max_delegations=settings.manager_max_delegations,
                 max_retries=settings.supervisor_max_retries,
                 min_confidence=settings.triage_min_confidence,
+                checkpointer=self.checkpointer,
+                thread_id=thread_id,
             )

@@ -69,8 +69,9 @@ class ModelTurn:
 
     text: str
     tool_requests: list[ToolRequest]
-    # The reply's raw items, appended to the history unchanged so the model sees its own
-    # earlier turns (including any reasoning) on the next call.
+    # The reply's items, appended to the history so the model sees its own earlier turns
+    # (including any reasoning) on the next call. Plain dicts, not the openai library's
+    # objects, so they can be saved in a checkpoint (Step 5.2).
     history_items: list[Any]
     input_tokens: int = 0
     output_tokens: int = 0
@@ -111,7 +112,9 @@ class OpenAIModel:
         return ModelTurn(
             text=response.output_text,
             tool_requests=requests,
-            history_items=list(response.output),
+            history_items=[
+                item.model_dump(mode="json", exclude_none=True) for item in response.output
+            ],
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
         )
@@ -172,6 +175,8 @@ class AgentResult:
     # Each draft the supervisor checked, with its verdict (Step 4.4).
     reviews: list["Review"] = field(default_factory=list)
     seconds: float = 0.0  # wall-clock time, measured only for triaged messages
+    # The run continued from a checkpoint instead of starting over (Step 5.2).
+    resumed: bool = False
 
     @property
     def routes(self) -> list[Route]:

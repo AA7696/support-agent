@@ -18,9 +18,11 @@ import sys
 from datetime import timedelta
 from types import FrameType
 
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from openai import AsyncOpenAI
 from sqlalchemy import make_url
 
+from support_agent.checkpoints import missing_migrations, open_checkpointer
 from support_agent.config import settings
 from support_agent.db.health import database_is_reachable
 from support_agent.db.session import SessionFactory, engine
@@ -44,6 +46,17 @@ async def startup_check(queue: SqsQueue) -> list[str]:
     if settings.openai_api_key is None:
         problems.append("OPENAI_API_KEY is not set (add it to the repo's .env)")
     return problems
+
+
+async def checkpoint_problems(saver: AsyncPostgresSaver) -> list[str]:
+    """The checkpoint tables must have every migration this version of the library expects
+    (Step 5.2). Checked once the database is known to answer."""
+    missing = await missing_migrations(saver)
+    if missing:
+        return [
+            f"the checkpoint tables lack {missing} migration(s): run `uv run alembic upgrade head`"
+        ]
+    return []
 
 
 async def serve(handler: JobHandler, queue: JobQueue, stop: asyncio.Event) -> None:
@@ -83,17 +96,18 @@ async def run() -> int:
     try:
         problems = await startup_check(queue)
         if problems:
-            for problem in problems:
-                print(f"Worker: {problem}", file=sys.stderr)
-            return 1
+            return report(problems)
         assert settings.openai_api_key is not None
-        async with AsyncOpenAI(
-            api_key=settings.openai_api_key.get_secret_value(), timeout=60
-        ) as client:
+        async with (
+            open_checkpointer() as saver,
+            AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60) as client,
+        ):
+            if problems := await checkpoint_problems(saver):
+                return report(problems)
             handler = JobHandler(
                 queue=queue,
                 sessions=SessionFactory,
-                run_agents=GraphRunner(client),
+                run_agents=GraphRunner(client, saver),
                 max_receives=settings.sqs_max_receives,
                 stale_after=timedelta(seconds=settings.sqs_visibility_timeout / 2),
             )
@@ -105,6 +119,12 @@ async def run() -> int:
         return 0
     finally:
         await engine.dispose()
+
+
+def report(problems: list[str]) -> int:
+    for problem in problems:
+        print(f"Worker: {problem}", file=sys.stderr)
+    return 1
 
 
 def main() -> None:

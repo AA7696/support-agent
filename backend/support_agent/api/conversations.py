@@ -13,9 +13,10 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from support_agent.api.deps import TenantDb, require
+from support_agent.api.deps import Checkpointer, TenantDb, require
 from support_agent.api.errors import NotFound
 from support_agent.auth.permissions import Permission
+from support_agent.checkpoints import thread_id_for
 from support_agent.db.models import (
     AgentRunStatus,
     Conversation,
@@ -115,3 +116,65 @@ async def get_conversation(
         # exists somewhere.
         raise NotFound("conversation_not_found", f"No conversation {conversation_id}")
     return ConversationDetail.model_validate(conversation)
+
+
+class StepOut(BaseModel):
+    """One saved checkpoint of an agent run (Step 5.2), for the trace view (Phase 7.2)."""
+
+    agent_run_id: uuid.UUID
+    # Who the step belongs to: "main" (triage, merge, supervisor), a department
+    # ("billing"), or a worker inside one ("billing/payments").
+    agent: str
+    step: int  # -1 is the input, then 0, 1, 2... within that agent
+    source: str  # "input": the start; "loop": after a step ran
+    changed: list[str]  # the state keys this step wrote
+    next: list[str]  # the nodes that run next (those started by Send show up as agents)
+    written_at: datetime
+
+
+INTERNAL = ("branch:to:", "__")  # LangGraph's own channels, not our state keys
+
+
+def agent_label(namespace: str) -> str:
+    """`billing:<task id>|payments:<task id>` -> `billing/payments`; `` -> `main`."""
+    names = [part.split(":")[0] for part in namespace.split("|") if part]
+    return "/".join(names) or "main"
+
+
+@router.get(
+    "/{conversation_id}/steps",
+    responses={401: {"description": "Not logged in"}, 404: {"description": "No such conversation"}},
+)
+async def list_steps(
+    conversation_id: uuid.UUID, _: CanRead, db: TenantDb, saver: Checkpointer
+) -> list[StepOut]:
+    """Every checkpoint of every agent run in the conversation, in the order written.
+    The runs come through the tenant session, and each thread id is built from the run's
+    own tenant, so another tenant's saved state can't be listed."""
+    conversation = await db.scalar(
+        select(Conversation)
+        .where(Conversation.id == conversation_id)
+        .options(selectinload(Conversation.agent_runs))
+    )
+    if conversation is None:
+        raise NotFound("conversation_not_found", f"No conversation {conversation_id}")
+    steps: list[StepOut] = []
+    for run in conversation.agent_runs:  # oldest first
+        config = {"configurable": {"thread_id": thread_id_for(run.tenant_id, run.id)}}
+        saved = [t async for t in saver.alist(config)]  # type: ignore[arg-type]
+        for t in sorted(saved, key=lambda t: t.checkpoint["ts"]):
+            updated = t.checkpoint.get("updated_channels") or []
+            steps.append(
+                StepOut(
+                    agent_run_id=run.id,
+                    agent=agent_label(t.config["configurable"].get("checkpoint_ns", "")),
+                    step=t.metadata.get("step", 0),
+                    source=t.metadata.get("source", ""),
+                    changed=[c for c in updated if not c.startswith(INTERNAL)],
+                    next=[
+                        c.removeprefix("branch:to:") for c in updated if c.startswith("branch:to:")
+                    ],
+                    written_at=datetime.fromisoformat(t.checkpoint["ts"]),
+                )
+            )
+    return steps

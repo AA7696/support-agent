@@ -138,6 +138,23 @@ logs `Run <id>: answered` about half a minute later, and staff see the reply and
 - `/public/...` has no login yet (identity checks: Step 6.3).
 - Ctrl+C stops the worker after the job in hand; a second Ctrl+C stops it at once.
 
+## Saved agent state (Step 5.2)
+
+Every run saves its state after each step in Postgres (LangGraph's `AsyncPostgresSaver`,
+`support_agent/checkpoints.py`), under one thread per run: `tenant:{tenant_id}:run:{run_id}`.
+
+- A worker killed mid-run loses nothing: when the job comes back (after 300 s), the next
+  worker reclaims the run and resumes from the last saved step. `agent_runs.resumes`
+  counts how often that happened. The step that was cut off runs again from its start.
+- `GET /conversations/{id}/steps` (staff, read permission) lists every saved step of the
+  conversation's runs: which agent (`main`, `orders`, `billing/payments`…), the step
+  number, what changed, what runs next and when.
+- Only the classes in `checkpoints.STATE_TYPES` are rebuilt when state is loaded; anything
+  else comes back as a plain dict with a warning. A new class in the graph's state goes on
+  that list.
+- The checkpoint tables are made by a migration (below). The worker refuses to start if a
+  newer `langgraph-checkpoint-postgres` brings migrations the database lacks.
+
 ## Windows note
 
 psycopg's async mode can't use Windows' default Proactor event loop, so the api, the worker
@@ -163,8 +180,11 @@ generated file** (it can't see renames, data changes or Python-side defaults), t
 `upgrade head`. Data migrations describe their tables with `sa.table(...)` and never import
 the models. Never edit a migration that has already run anywhere else; add a new one.
 
-The revisions so far: enable pgvector, the seven tables, and the version 1 tenant
-(`demo-store`, fixed id `d90c35a4-fae9-4cbb-9aaf-8344b55319f1`).
+The revisions so far: enable pgvector, the seven tables, the version 1 tenant
+(`demo-store`, fixed id `d90c35a4-fae9-4cbb-9aaf-8344b55319f1`), a unique reply per agent
+run, and LangGraph's checkpoint tables plus `agent_runs.resumes`. The checkpoint tables
+belong to the library: the migration runs its own SQL, and `migrations/env.py` keeps
+autogenerate from trying to drop them.
 
 The tests build their schema with these migrations too: `support_agent_test` for the
 normal tests, `support_agent_migrations_test` for the up/down tests in

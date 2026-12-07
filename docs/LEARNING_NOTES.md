@@ -775,3 +775,39 @@ The model gets a fixed, safe message ("don't guess; a colleague will follow up")
 7. How does a job end up in the dead-letter queue, and what does the worker do on its last try?
 8. Why doesn't the worker keep a database transaction open while the agents run?
 9. What does the first Ctrl+C do to the worker, and why is a second one still safe?
+
+## Step 5.2: Saving agent state to Postgres
+
+**What was built:** every agent run saves its state to Postgres after each step. A worker killed in the middle of a run is replaced by another that carries on from the last saved step instead of starting over, and staff can list every step a conversation's runs took.
+
+**Checkpoints and super-steps.** LangGraph runs a graph in super-steps: every node that is ready runs, then their updates are applied. After each super-step a *checkpointer* writes a checkpoint: the whole state, plus which nodes run next.
+
+**Threads.** Checkpoints are grouped under a `thread_id` you choose. Here it is one thread per agent run, `tenant:{tenant_id}:run:{agent_run_id}`. The checkpoint tables have no tenant column, so the tenant filter can't protect them; the thread id, built in one helper from the run's own tenant, is the boundary.
+
+**Resume.** Invoke the graph with input `None` on a thread with pending nodes and it continues from the last checkpoint. The worker asks first (`aget_state`): pending nodes → resume; a finished result → return it without running anything; no state → start with the message. A resumed run adds 1 to `agent_runs.resumes`, so you can see it happened.
+
+**Pending writes.** When parallel branches run in one super-step and one finishes before the crash, its update is saved as a *pending write*. On resume only the branch that didn't finish runs again. The step that was cut off restarts from its beginning, including its model calls, which is why Phase 6's write actions need idempotency keys.
+
+**Subgraphs and nested graphs.** The department subgraphs, and even the worker agents invoked inside a node, are checkpointed under their own namespaces (`orders`, `billing`, …) and resume from their own checkpoints.
+
+**Durability modes.** `sync` writes each checkpoint before the next step starts; `async` (the default) writes it alongside, which is faster but a crash can lose the last step; `exit` writes only at the end and can't resume a crash at all. This project uses `sync`: a few milliseconds per step against model calls that take seconds.
+
+**Serialization is a security question.** A checkpoint must be turned back into Python objects. If the stored data could name any class, whoever can write to the table chooses what code gets imported. An allowlist (`STATE_TYPES`) says which classes may be rebuilt; anything else comes back as a plain dict. That is also why the OpenAI reply objects are stored as plain dicts: another library's internals shouldn't be in our database or our allowlist.
+
+**Two owners of one schema.** The library ships its own migrations; this project's rule is "Alembic builds the schema". The bridge: an Alembic migration runs the library's statements and records them as done in the library's own version table, and `env.py` tells autogenerate to ignore those tables. The worker checks at startup that the library has nothing newer.
+
+**The trace for free.** Every checkpoint is kept, so `alist(thread)` is a step-by-step record of a run: `GET /conversations/{id}/steps` shows what ran, in which agent, in what order, and when. Phase 7.2's trace view will read it.
+
+**Testing durability.** Offline, a node that raises once stops the run; the test checks that the second invocation repeats nothing that finished, parallel branch included. An exception lets LangGraph finish its writes, so it can't tell `sync` from `async`: only killing the real worker process can, which is the live check.
+
+### Test yourself
+1. What is a checkpoint, and when does LangGraph write one?
+2. Why is the thread one agent run and not one conversation? What would go wrong in our state with one thread per conversation?
+3. Why must the thread id include the tenant, when every other table is protected by the tenant filter?
+4. A run with Orders and Billing in parallel is killed after Billing finished but before Orders did. What runs again on resume, and how does LangGraph know?
+5. What is the difference between `sync`, `async` and `exit` durability, and which one can lose the last step in a crash?
+6. Why is the serializer given an allowlist? What happens to a class that isn't on it?
+7. Why do the worker agents store OpenAI output items as plain dicts?
+8. The library has its own migrations. How does this project keep Alembic in charge, and how does the worker notice if the library needs more?
+9. What does the worker do with a run whose thread already holds a finished result, and why?
+10. The step that was cut off runs again from its start. Why does that matter for Phase 6's refunds?

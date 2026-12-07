@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.165.2",
     "httpx2>=2.18.0",
     "langgraph>=1.2.25",
+    "langgraph-checkpoint-postgres>=3.2.1",
     "openai>=3.65.0",
     "psycopg[binary]>=3.3.9",
     "pwdlib[argon2]>=0.4.2",

@@ -309,7 +309,16 @@ async def test_openai_model_turns_a_response_into_a_turn() -> None:
     assert turn.tool_requests == [
         ToolRequest("call_abc", "lookup_order", '{"order_number":"ORD-10002"}')
     ]
-    assert len(turn.history_items) == 2  # both items go back into the history unchanged
+    # Both items go back into the history, as plain dicts that a checkpoint can hold.
+    assert [type(item) for item in turn.history_items] == [dict, dict]
+    assert turn.history_items[1] == {
+        "id": "fc_1",
+        "call_id": "call_abc",
+        "name": "lookup_order",
+        "arguments": '{"order_number":"ORD-10002"}',
+        "type": "function_call",
+        "status": "completed",
+    }
     assert (turn.input_tokens, turn.output_tokens) == (321, 12)
     assert sent["model"] == "some-model"
     assert sent["instructions"] == "be nice"

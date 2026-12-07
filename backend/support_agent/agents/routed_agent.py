@@ -38,6 +38,8 @@ import time
 from datetime import date
 from typing import Annotated, Any, TypedDict
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -135,8 +137,10 @@ def build_routed_graph(
     max_retries: int,
     today: date,
     min_confidence: float,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> CompiledStateGraph[Any]:
-    """The compiled triage graph. Run it with run_routed()."""
+    """The compiled triage graph. Run it with run_routed(). With a checkpointer, its state
+    is saved after every step, departments and worker agents included (Step 5.2)."""
     merge_instructions = MERGE_INSTRUCTIONS.format(today=today.isoformat())
     supervisor_instructions = SUPERVISOR_INSTRUCTIONS.format(today=today.isoformat())
 
@@ -304,7 +308,7 @@ def build_routed_graph(
     builder.add_edge("merge", "supervisor")
     builder.add_conditional_edges("supervisor", after_review, [*DEPARTMENTS, "merge", END])
     builder.add_edge("escalation", END)
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 async def run_routed(
@@ -320,10 +324,22 @@ async def run_routed(
     max_retries: int,
     min_confidence: float,
     today: date | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    thread_id: str | None = None,
 ) -> AgentResult:
     """Triage one customer message, answer it in the right departments and have the
     supervisor check the reply. The result also carries the triage form, the plan, every
-    review and how long it all took."""
+    review and how long it all took.
+
+    With a checkpointer and a thread id (Step 5.2), each step is saved before the next one
+    starts (durability "sync"), and a thread that already has state is not started again:
+    - unfinished (a worker died, or an attempt failed): it continues from the last
+      checkpoint; only the step that was cut off runs again;
+    - finished (the run ended, but its result was never stored): its result is returned
+      as it is, without running anything.
+    Either way `result.resumed` is True."""
+    if (checkpointer is None) != (thread_id is None):
+        raise ValueError("give both a checkpointer and a thread id, or neither")
     graph = build_routed_graph(
         triage_model,
         manager_model,
@@ -335,8 +351,10 @@ async def run_routed(
         max_retries=max_retries,
         today=today or date.today(),
         min_confidence=min_confidence,
+        checkpointer=checkpointer,
     )
-    initial: RoutedState = {
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}} if thread_id else {}
+    initial: RoutedState | None = {
         "question": question,
         "triage": None,
         "plan": None,
@@ -346,11 +364,24 @@ async def run_routed(
         "reviews": [],
         "result": None,
     }
+    resumed = False
+    if checkpointer is not None:
+        saved = await graph.aget_state(config)
+        if saved.next:  # unfinished: continue it
+            initial, resumed = None, True
+        elif saved.values.get("result") is not None:  # finished: nothing left to run
+            final = saved.values
+            return finish(final, resumed=True, seconds=0.0)
     started = time.perf_counter()
-    final = await graph.ainvoke(initial)
+    final = await graph.ainvoke(initial, config, durability="sync" if checkpointer else None)
+    return finish(final, resumed=resumed, seconds=time.perf_counter() - started)
+
+
+def finish(final: dict[str, Any], *, resumed: bool, seconds: float) -> AgentResult:
+    """The result from the graph's final state, with the triage form and the plan."""
     result: AgentResult = final["result"]
     result.triage, result.plan = final["triage"], final["plan"]
-    result.seconds = time.perf_counter() - started
+    result.seconds, result.resumed = seconds, resumed
     return result
 
 

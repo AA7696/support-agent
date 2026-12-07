@@ -4,6 +4,8 @@ import asyncio
 import logging
 import signal
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 
@@ -73,8 +75,19 @@ def test_the_worker_serves_until_stopped(
     async def serve_once(handler: JobHandler, queue: Any, stop: asyncio.Event) -> None:
         assert handler.max_receives == settings.sqs_max_receives
         assert handler.stale_after == timedelta(seconds=settings.sqs_visibility_timeout / 2)
+        assert handler.run_agents.checkpointer == "the saver"  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def fake_checkpointer() -> AsyncIterator[str]:
+        yield "the saver"
+
+    async def no_checkpoint_problems(saver: Any) -> list[str]:
+        assert saver == "the saver"
+        return []
 
     monkeypatch.setattr(worker, "startup_check", no_problems)
+    monkeypatch.setattr(worker, "open_checkpointer", fake_checkpointer)
+    monkeypatch.setattr(worker, "checkpoint_problems", no_checkpoint_problems)
     monkeypatch.setattr(worker, "serve", serve_once)
     monkeypatch.setattr(worker, "stop_on_signals", lambda stop: None)
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
@@ -188,7 +201,7 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
         slug="s", name="S", store_api_url="http://s.store", store_api_token_ref="S_TOKEN"
     )
     async with AsyncOpenAI(api_key="sk-test") as client:
-        result = await runner.GraphRunner(client)("Where?", tenant)
+        result = await runner.GraphRunner(client, "the saver")("Where?", tenant, "thread-1")  # type: ignore[arg-type]
 
     assert result.answer == "ok"
     assert seen["question"] == "Where?"
@@ -203,3 +216,27 @@ async def test_the_runner_uses_the_tenants_own_store_and_the_settings(
         settings.agent_max_steps,
     )
     assert seen["supervisor_model"].model == settings.supervisor_model
+    assert (seen["checkpointer"], seen["thread_id"]) == ("the saver", "thread-1")
+
+
+def test_the_worker_refuses_to_start_when_checkpoint_tables_are_behind(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def no_problems(_: Any) -> list[str]:
+        return []
+
+    @asynccontextmanager
+    async def fake_checkpointer() -> AsyncIterator[str]:
+        yield "the saver"
+
+    async def one_missing(saver: Any) -> int:
+        return 1
+
+    monkeypatch.setattr(worker, "startup_check", no_problems)
+    monkeypatch.setattr(worker, "open_checkpointer", fake_checkpointer)
+    monkeypatch.setattr(worker, "missing_migrations", one_missing)
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("sk-test"))
+    with pytest.raises(SystemExit) as exit_info:
+        worker.main()
+    assert exit_info.value.code == 1
+    assert "lack 1 migration(s): run `uv run alembic upgrade head`" in capsys.readouterr().err

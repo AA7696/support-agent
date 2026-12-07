@@ -152,15 +152,17 @@ async def test_both_departments_answer_and_one_merged_reply_goes_out() -> None:
 
 
 async def test_departments_run_at_the_same_time() -> None:
-    managers, _ = both_reply(delay=0.3)  # each department takes 0.3 s
+    # Each department takes 0.6 s. The graph's own work adds about 0.15 s under coverage, so
+    # the delay must be large enough that the two cases stay far apart (0.3 s was too tight).
+    managers, _ = both_reply(delay=0.6)
     merge = ScriptedModel(answer("Both done."))
     started = time.perf_counter()
     result = await routed(FixedTriage(*TWO_PARTS), managers, ModelsByInstructions({MERGE: merge}))
     elapsed = time.perf_counter() - started
 
-    assert elapsed < 0.5  # one after the other would take at least 0.6 s
-    assert all(d.seconds >= 0.3 for d in result.departments)
-    assert result.seconds >= 0.3
+    assert elapsed < 1.0  # one after the other would take at least 1.2 s
+    assert all(d.seconds >= 0.6 for d in result.departments)
+    assert result.seconds >= 0.6
 
 
 async def test_results_come_back_in_triage_order_not_finishing_order() -> None:

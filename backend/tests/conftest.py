@@ -22,8 +22,9 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from fastapi import Depends
+from fastapi import Depends, FastAPI
 from httpx2 import ASGITransport, AsyncClient
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from openai import AsyncOpenAI
 from pydantic import SecretStr
 from sqlalchemy import make_url
@@ -49,6 +50,7 @@ from support_agent.api.app import create_app
 from support_agent.api.deps import get_session_factory, require
 from support_agent.auth.passwords import hash_password
 from support_agent.auth.permissions import Permission
+from support_agent.checkpoints import open_checkpointer
 from support_agent.config import settings
 from support_agent.db.models import (
     Conversation,
@@ -254,10 +256,9 @@ async def staff(two_tenants: TwoTenants) -> Staff:
 
 
 @pytest.fixture
-async def api(
-    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[AsyncClient]:
-    """The real app, on the rolled-back test sessions, with a known JWT secret.
+def app(sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    """The real app, on the rolled-back test sessions, with a known JWT secret. Tests that
+    need more (the checkpointer) add their own dependency overrides.
 
     It also has POST /test-only/approve, guarded by the approve permission: the real
     approval endpoint arrives in Step 6.2 with the same `require(...)` on it.
@@ -272,8 +273,23 @@ async def api(
     ) -> dict[str, str]:
         return {"approved_by": user.email}
 
+    return app
+
+
+@pytest.fixture
+async def api(app: FastAPI) -> AsyncIterator[AsyncClient]:
+    """A client for the app. ASGITransport doesn't run the app's lifespan."""
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
+
+
+@pytest.fixture
+async def checkpointer(engine: AsyncEngine) -> AsyncIterator[AsyncPostgresSaver]:
+    """The real Postgres checkpointer on the test database (Step 5.2). It uses its own
+    connections, so what it writes is not rolled back; every test's thread ids are new,
+    and the database is wiped at the start of each test session."""
+    async with open_checkpointer(database_url_for_tests(), max_size=2) as saver:
+        yield saver
 
 
 async def login(client: AsyncClient, user: User) -> dict[str, str]:

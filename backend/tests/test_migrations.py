@@ -15,6 +15,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, create_engine, inspect, text
 
+from support_agent.checkpoints import CHECKPOINT_TABLES
 from support_agent.config import settings
 from support_agent.db import models  # noqa: F401  (registers every table on Base.metadata)
 from support_agent.db.base import Base
@@ -25,6 +26,8 @@ from .conftest import alembic_config, database_url_for_tests, wipe_database
 # someone edits the migration's id, this test should notice.
 DEFAULT_TENANT_ID = uuid.UUID("d90c35a4-fae9-4cbb-9aaf-8344b55319f1")
 MODEL_TABLES = set(Base.metadata.tables)
+# Plus LangGraph's checkpoint tables (Step 5.2), created by a migration but not models.
+ALL_TABLES = MODEL_TABLES | CHECKPOINT_TABLES
 
 
 @dataclass
@@ -61,7 +64,7 @@ def db() -> Iterator[EmptyDatabase]:
 def test_upgrade_head_creates_every_table(db: EmptyDatabase) -> None:
     assert db.tables() == set()
     command.upgrade(db.cfg, "head")
-    assert db.tables() == MODEL_TABLES
+    assert db.tables() == ALL_TABLES
     assert len(MODEL_TABLES) == 7
 
 
@@ -96,7 +99,7 @@ def test_downgrade_base_leaves_an_empty_database(db: EmptyDatabase) -> None:
     assert db.current_revision() is None
     # ...and it can be built again from there.
     command.upgrade(db.cfg, "head")
-    assert db.tables() == MODEL_TABLES
+    assert db.tables() == ALL_TABLES
 
 
 def test_every_revision_downgrades_and_upgrades_again(db: EmptyDatabase) -> None:
@@ -125,4 +128,5 @@ def test_offline_mode_prints_the_sql(db: EmptyDatabase, capsys: pytest.CaptureFi
     assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
     assert "CREATE TABLE tenants" in sql
     assert "demo-store" in sql
+    assert "CREATE TABLE IF NOT EXISTS checkpoints" in sql  # the library's SQL, printed too
     assert db.tables() == set()  # nothing was actually run
