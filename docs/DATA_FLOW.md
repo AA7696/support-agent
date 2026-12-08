@@ -422,6 +422,43 @@ sequenceDiagram
 
 Someone else's conversation, or the same email's at another shop, is 404 on both routes. No login: the page's handlers answer 401 `not_logged_in` without calling support-api.
 
+## 10. The evaluation
+
+`uv run support-eval run` (Step 8.1) runs the same agent graph as the worker, in its own process, on fixed cases, and scores what happened. No api, queue, worker or support database: tool calls and approvals are collected in memory. Only the store is real, and it is reset to its seed data around the cases that change it.
+
+```mermaid
+sequenceDiagram
+    participant E as support-eval (evals/cli.py)
+    participant S as store_api (store-reset)
+    participant G as run_routed (agent graph)
+    participant P as StorePolicy (default rules)
+    participant SA as store-api :8001
+    participant O as OpenAI
+    participant J as Judge (gpt-5)
+    participant F as evals/results/*.json
+
+    E->>E: load evals/cases.yaml (Pydantic: a typo fails loudly)
+    E->>S: uv run store-reset (store as seeded)
+    par read-only cases, 4 at a time
+        E->>G: message as the case's customer · in-memory checkpointer · thread eval:{case}
+        G->>O: triage, managers, workers, merge, supervisor
+        G->>P: every tool call
+        P->>SA: facts · reads · (no actions expected here)
+        P-->>E: each decision recorded in memory · a needs_approval action opens an in-memory approval and pauses
+        G-->>E: AgentResult → Observation (categories, tool calls, approvals, outcome, reply, cost from build_trace, seconds)
+    end
+    loop each case that cancels or refunds, one at a time
+        E->>S: uv run store-reset
+        E->>G: the case, as above (now the action runs for real against the store)
+    end
+    E->>E: code checks: routing · tools · forbidden · actions · unexpected actions · outcome
+    E->>J: message + tool results + reply + yes/no statements (not for paused runs)
+    J-->>E: met / not met, with a reason, per statement
+    E->>F: commit, models, summary, every case's checks and observation
+    E->>S: uv run store-reset (leave the store as seeded)
+    Note over E,F: support-eval compare A B: each measure side by side, cases that got better or worse
+```
+
 ## 9. Where it is heading
 
 The target flow from the planning diagram. Built parts are solid; dashed parts show the step that adds them.
@@ -466,3 +503,5 @@ flowchart LR
 | 7.1 | The customer now uses the store page in `web/` (Next.js). Its server reads products (new store-api `GET /products`) and the customer's orders with the store token, and its route handlers pass chat traffic on to support-api with a customer token minted per request, so the browser holds no token. New customer routes `GET /public/{slug}/conversations/{id}` and `/events`; the customer's stream drops flags and turns steps into sentences. §1 gains the web app and its arrows (the customer stream is now built); new §8 shows the page, the proxy and the filtered stream; old §8 renumbered §9, where the widget's arrows are now built (the dashboard stays for 7.2). |
 | 7.2 | Staff now use the dashboard in `web/`: a login Server Action keeps the staff JWT in an httpOnly cookie, `proxy.ts` sends anyone without it to `/login`, and the pages call support-api with it. The worker saves each run's trace to the new `trace_spans` table (layers, model calls with timing and tokens, tool calls with the policy decision) and prices it from `MODEL_PRICES` into `agent_runs.cost_micro_usd`. Every conversation event, a new customer message and a staff decision also go to a tenant inbox stream, served as `GET /conversations/events`. `GET /conversations` gains `status` filters and a `flagged` field; `GET /conversations/{id}/trace` is new. §1 gains the dashboard, the trace and the inbox stream; §7 is redrawn as the dashboard flow (it was the plain staff request); §9's dashboard arrows are now built (approvals and replies stay for 7.3). |
 | 7.3 | Staff now act from the dashboard: an approval queue (`/dashboard/approvals`, also on each conversation's page) decides through `POST /approvals/{id}/decision`, which now needs `conversations:handle`; new `POST /conversations/{id}/take-over`, `/messages`, `/hand-back` and `/resolve` lock the conversation row so two staff can't both win. Each change posts a system or staff message and publishes a new `message` event on the conversation's stream (customer messages too), which reaches the customer's chat (first names only), the staff page and the inbox. The worker locks the same row before saving: after a takeover it keeps the answer in `agent_runs.unsent_reply` and publishes `run withheld` instead of posting. Hand back queues a run if the customer is unanswered. §1's staff decision arrow is now built and solid, with the new routes; §6 names the new permission; §7 gains the ownership state diagram and the takeover sequence; §8 the message events; §9's dashboard arrows are now built. |
+| 8.1 | New §10: the evaluation. `support-eval` runs `run_routed` in its own process on the cases in `backend/evals/cases.yaml`, as each case's customer, with the default rules, an in-memory checkpointer and tool calls and approvals collected in memory (no api, queue, worker or support database). The store is reset before the run, before each case that cancels or refunds (those run one at a time, after the read-only ones), and after. Code checks, then a gpt-5 judge on the reply; results saved as JSON and compared with `support-eval compare`. Nothing in the running system's flow changed. |
+

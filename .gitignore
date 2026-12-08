@@ -45,3 +45,7 @@ crash.log
 .idea/
 .DS_Store
 Thumbs.db
+
+# Evaluation runs (Step 8.1): only the promoted baseline is kept in git
+backend/evals/results/*
+!backend/evals/results/baseline.json

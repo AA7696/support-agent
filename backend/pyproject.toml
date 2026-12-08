@@ -17,6 +17,7 @@ dependencies = [
     "pydantic-settings>=2.16.4",
     "pyjwt>=2.15.1",
     "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
     "redis>=8.2.0",
     "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn>=0.55.0",
@@ -31,6 +32,8 @@ support-worker = "support_agent.worker.main:main"
 support-create-user = "support_agent.auth.cli:main"
 # `uv run support-customer-token --email ...`: a customer token, as the shop's site signs (6.3)
 support-customer-token = "support_agent.auth.customer_token_cli:main"
+# `uv run support-eval run --reset-store`: the evaluation set, scored (Step 8.1)
+support-eval = "support_agent.evals.cli:main"
 # `uv run support-agent-ask "Where is ORD-10002?"`: the hand-written agent (Step 3.1)
 support-agent-ask = "support_agent.agents.ask_cli:main"
 
@@ -50,6 +53,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
     "types-boto3[sqs]>=1.44.19",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [tool.ruff]

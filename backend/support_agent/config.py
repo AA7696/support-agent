@@ -69,7 +69,13 @@ class Settings(BaseSettings):
     # MODEL_PRICES={"gpt-5-mini": {"input": 0.25, "cached_input": 0.025, "output": 2.0}}
     model_prices: dict[str, ModelPrice] = {
         "gpt-5-mini": ModelPrice(input=0.25, cached_input=0.025, output=2.00),
+        # The evaluation's judge (Step 8.1); same page, checked 2026-12-08.
+        "gpt-5": ModelPrice(input=1.25, cached_input=0.125, output=10.00),
     }
+    # The evaluation (Step 8.1, D-044): the model that judges replies, stronger than the
+    # agents it judges, and how many cases run at once.
+    eval_judge_model: str = "gpt-5"
+    eval_concurrency: int = Field(default=4, ge=1)
 
     # The job queue (D-008, Step 5.1): ElasticMQ locally, Amazon SQS on AWS. The api sends
     # one job per customer message; the worker receives, runs the agents and deletes it.

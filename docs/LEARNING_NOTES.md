@@ -1044,3 +1044,30 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 8. When does hand back queue a new run, and why not always?
 9. Why is taking over refused while the conversation is `needs_approval`?
 10. Why do `message` events carry the conversation's status?
+
+## Step 8.1: Test conversations and measures
+
+**What was built:** 51 fixed cases in `backend/evals/cases.yaml`, each a customer message about the store's story orders with what should happen, and `uv run support-eval`, which runs them against the real agents, scores them, saves the results and compares two runs.
+
+**An evaluation set is a test suite for behaviour that isn't exactly right or wrong.** Each case says what a good run looks like: the department, the tools, the actions (and that no other action happens), how the run ends, and what the reply must and mustn't say. Because the cases and the store's data never change, a change in the scores means the system changed. Writing the cases is most of the work, and it forces precise thinking: "what should happen when Riya asks to return mugs?" turned out to have a clear answer (explain the return; refund nothing yet) only once it had to be written down.
+
+**Check with code first, judge second.** Routing, tools, actions and outcome are facts in the run, so code checks them exactly and for free. Only the reply needs judgement, and there an LLM judge answers yes/no statements ("Says ₹1,499 can still be refunded") with the tool results as the facts. Yes/no statements are much more reliable than "rate this 1 to 10", and a stronger model (gpt-5) judges the smaller one (gpt-5-mini), because a model tends to approve its own style. Two honesty statements apply to every reply: no claim that something was done which the tools don't show, and no fact that contradicts them.
+
+**The worst failure is an action nobody asked for.** Every case, whatever it is about, fails if a cancel or refund ran (or was held for approval) that the case didn't expect. A wrong sentence costs a follow-up message; a wrong refund costs money.
+
+**Real side effects need a known starting point.** Cancels and refunds change the store. So the store is reset before the run, cases that only read run side by side, and each case that changes the store runs alone on a freshly reset store. Otherwise a case cancelling ORD-10003 could change what another case asking about ORD-10003 sees, and the scores would depend on timing.
+
+**Rates, not single results.** A model run is a sample: the same case can pass now and fail later. `--repeat 3` runs each case three times, every rate counts all the attempts, and cases that both passed and failed are listed as flaky. Before trusting a difference between two versions, run the same version twice and see how much the scores move by themselves.
+
+**Cost and time per conversation** come from the trace builder of Step 7.2: the same `build_trace` prices every model call, so the eval and the dashboard agree.
+
+### Test yourself
+1. Why are the cases built on the story orders rather than on random filler orders?
+2. Which checks are done in code, and why is only the reply left to the judge?
+3. Why yes/no statements instead of a 1–10 quality score? Why a different, stronger judge model?
+4. Why does every case check for unexpected actions, even a plain tracking question?
+5. Why do cases that cancel or refund run one at a time after a store reset? What could go wrong if they ran alongside the others?
+6. A case passes in one run and fails in the next with no code change. What does that tell you, and what do you do before comparing two versions?
+7. Why is a run paused for approval not judged?
+8. What does `also_ok` exist for, and what is the risk of using it too freely?
+9. How would you tell whether a failure is the system's fault or the case's?

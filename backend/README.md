@@ -276,6 +276,33 @@ All need `conversations:handle`; each locks the conversation row, so two staff c
   `agent_runs.unsent_reply` (shown in the trace) and it publishes `run` `withheld`.
 - `GET /approvals` now includes each approval's `customer` and accepts `conversation_id`.
 
+## Evaluation (Step 8.1)
+
+About 50 fixed cases in `evals/cases.yaml`, each a customer message with what should happen,
+run against the real agents and scored. Needs `OPENAI_API_KEY`, `STORE_API_TOKEN` and
+store-api running.
+
+```bash
+uv run support-eval run --reset-store              # every case; prints scores, saves a JSON file
+uv run support-eval run --reset-store --only refund --repeat 3
+uv run support-eval run --no-reset --case track-delivered --no-judge
+uv run support-eval compare baseline latest        # measure by measure, and cases that flipped
+uv run support-eval promote latest                 # make a run the committed baseline
+```
+
+- The agents run in this process (`run_routed`), as the worker runs them, with the default
+  rules (₹2,000, 30 days), tool calls collected in memory and an in-memory checkpointer, so
+  an action that needs a person really pauses.
+- Cases that cancel or refund need the store as seeded: `--reset-store` runs
+  `uv run store-reset` in `store_api/` before the run, before each such case (they run one at
+  a time, after the read-only ones) and after. It wipes the dev store back to its seed data.
+- Checks: routing (the set of triage categories), tools, forbidden tools, actions (order and
+  amount), no unexpected actions (any cancel or refund the case didn't ask for), outcome
+  (answered, handed over, waiting for approval), and a judge (`EVAL_JUDGE_MODEL`, gpt-5) on
+  each reply statement plus two honesty statements. A case passes only if all pass.
+- Results go to `evals/results/` (gitignored except `baseline.json`). A full run takes
+  about 15 minutes and costs well under a dollar.
+
 ## Windows note
 
 psycopg's async mode can't use Windows' default Proactor event loop, so the api, the worker
