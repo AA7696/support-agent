@@ -6,11 +6,20 @@
 //                                                                 ↘ waiting (approval)
 //                                                                 ↘ with_person (handed over)
 //
+// A staff member can take over at any point (Step 7.3): their `message` events (a system
+// line, then their replies) carry the conversation's status, which sets the phase.
+//
 // A new EventSource replays the conversation's kept events from the start, so old runs
 // pass through quickly on a reload: replies already shown are skipped by message id.
 
 export type Sender = "customer" | "ai" | "staff" | "system";
-export type ChatMessage = { id: string; sender: Sender; content: string; pending?: boolean };
+export type ChatMessage = {
+  id: string;
+  sender: Sender;
+  content: string;
+  author?: string | null; // a staff reply's writer, first name only
+  pending?: boolean;
+};
 
 export type Phase =
   | "loading" // reading a saved conversation
@@ -31,7 +40,14 @@ export type ChatState = {
 
 export const initialState: ChatState = { phase: "loading", messages: [], progress: [], error: null };
 
-export type RunStatus = "started" | "answered" | "handed_over" | "waiting_approval" | "will_retry" | "failed";
+export type RunStatus =
+  | "started"
+  | "answered"
+  | "handed_over"
+  | "waiting_approval"
+  | "will_retry"
+  | "failed"
+  | "withheld"; // finished after a staff member took over: they answer instead
 
 export type Action =
   | { type: "loaded"; messages: ChatMessage[]; status: string | null }
@@ -41,6 +57,7 @@ export type Action =
   | { type: "run"; status: RunStatus }
   | { type: "progress"; text: string }
   | { type: "reply"; messageId: string; content: string }
+  | { type: "message"; message: ChatMessage; status: string }
   | { type: "stream_lost" };
 
 const WITH_PERSON = "A colleague is looking after this conversation and will reply here.";
@@ -94,6 +111,8 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
           return { ...state, phase: "queued", progress: [...state.progress, "Something went wrong, trying again…"] };
         case "failed":
           return { ...state, phase: "with_person", progress: [], error: WITH_PERSON };
+        case "withheld":
+          return { ...state, phase: "with_person", progress: [] };
       }
       return state;
     case "progress":
@@ -104,6 +123,19 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
         ...state,
         messages: withMessage(state.messages, { id: action.messageId, sender: "ai", content: action.content }),
       };
+    case "message": {
+      // A staff reply or a system line. Who answers next follows the conversation's status;
+      // a run still on its way (queued, working) keeps its phase until it reports back.
+      const messages = withMessage(state.messages, action.message);
+      const busy = state.phase === "sending" || state.phase === "queued" || state.phase === "working";
+      if (action.status === "human_handling") {
+        return { ...state, messages, phase: "with_person", progress: [], error: null };
+      }
+      if (action.status === "ai_handling" || action.status === "resolved") {
+        return { ...state, messages, phase: busy ? state.phase : "idle", error: null };
+      }
+      return { ...state, messages };
+    }
     case "stream_lost":
       return state.phase === "working" || state.phase === "queued"
         ? { ...state, progress: [...state.progress, "Reconnecting…"] }

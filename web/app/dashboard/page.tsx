@@ -83,6 +83,7 @@ async function Inbox({ searchParams }: { searchParams: PageProps<"/dashboard">["
                     ⚑ Flagged
                   </span>
                 )}
+                {c.status === "human_handling" && <Owner name={c.assigned_user?.name ?? null} />}
                 <span className={`rounded-full px-2 py-0.5 text-xs ring-1 ${STATUS_STYLES[c.status]}`}>
                   {STATUS_LABELS[c.status]}
                 </span>
@@ -93,6 +94,18 @@ async function Inbox({ searchParams }: { searchParams: PageProps<"/dashboard">["
         </ul>
       )}
     </>
+  );
+}
+
+/** Who has a conversation that is with a person (Step 7.3). "Unclaimed": the agents
+ * handed it over and nobody has taken it yet, so it stands out. */
+function Owner({ name }: { name: string | null }) {
+  return name ? (
+    <span className="text-xs text-violet-700">{name}</span>
+  ) : (
+    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">
+      Unclaimed
+    </span>
   );
 }
 

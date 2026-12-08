@@ -1,7 +1,7 @@
 # web
 
 The Next.js frontend (Next.js 16, App Router, Cache Components, Tailwind 4). The mock store
-page with the customer chat widget (Step 7.1) and the staff dashboard (Step 7.2).
+page with the customer chat widget (Step 7.1) and the staff dashboard (Steps 7.2 and 7.3).
 
 ```bash
 cp .env.example .env.local   # fill in STORE_API_TOKEN and CUSTOMER_TOKEN_SECRET from the repo's .env
@@ -33,6 +33,10 @@ and replies.
 | `app/dashboard/conversations/[id]/` | The chat beside each run's trace |
 | `components/trace-view.tsx` | The trace as a tree of `<details>` rows with waterfall bars |
 | `components/live-refresh.tsx` | Listens to a stream and re-renders the page on change |
+| `app/dashboard/approvals/` | The approval queue, oldest first (Step 7.3) |
+| `app/dashboard/actions.ts` | Server Actions: decide, take over, reply, hand back, resolve |
+| `components/approval-card.tsx` | One paused action: rule, reason, arguments; approve / edit / reject |
+| `components/staff-chat.tsx` | The conversation's controls and chat; staff replies are optimistic |
 | `app/api/staff/...` | The staff streams, passed through with the token from the cookie |
 | `lib/staff.ts`, `lib/sse.ts` | Calls to support-api as staff; the SSE pass-through |
 
@@ -60,3 +64,17 @@ stream (the tenant's inbox, or the conversation's) and re-renders when an event 
 so the data shown always comes from the api. The trace shows, per run: triage, each
 department and worker, every model call (time, tokens, cost) and every tool call with
 the policy's decision; click a row for its details.
+
+## Acting on conversations (Step 7.3)
+
+Agents and admins see buttons; viewers don't (support-api refuses them anyway). Approvals
+are decided at `/dashboard/approvals` or on the conversation's page. On a conversation:
+**Take over** (the AI stops answering; a run already working keeps its answer instead of
+sending it), reply in the box, **Hand back to AI** (it answers anything left unanswered),
+**Resolve**. If a colleague got there first, you see their name and the page refreshes.
+
+Decisions and takeovers wait for the server; a reply shows at once, greyed, while it is
+sent (`useOptimistic`), and goes back into the box if sending fails. The customer's chat
+shows staff replies with the first name, and lines such as "Asha from support joined the
+chat."
+

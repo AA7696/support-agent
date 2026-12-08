@@ -1,4 +1,5 @@
-"""The tenant's conversations, read-only for now (the inbox comes in Phase 7).
+"""The tenant's conversations: the inbox, one conversation, its steps, trace and live
+events. Acting on a conversation (take over, reply, hand back) is in handling.py.
 
 Nothing here mentions tenant_id: the session from get_db is already limited to the
 token's tenant, so another tenant's conversation simply doesn't exist for this request.
@@ -33,6 +34,17 @@ from support_agent.events import agent_label, inbox_key_for, stream_key_for
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
 CanRead = Annotated[User, Depends(require(Permission.READ_CONVERSATIONS))]
+# Decide approvals, take over, reply, hand back, resolve (Steps 6.2 and 7.3, D-043).
+CanHandle = Annotated[User, Depends(require(Permission.HANDLE_CONVERSATIONS))]
+
+
+class StaffRef(BaseModel):
+    """A staff member, as other staff see them."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
 
 
 class CustomerOut(BaseModel):
@@ -49,6 +61,7 @@ class MessageOut(BaseModel):
     id: uuid.UUID
     sender: MessageSender
     author_user_id: uuid.UUID | None
+    author: StaffRef | None = None  # who wrote a staff message (Step 7.3)
     content: str
     created_at: datetime
     # A customer message that looked like an attempt to manipulate the agents (Step 6.3).
@@ -64,6 +77,9 @@ class ConversationSummary(BaseModel):
     status: ConversationStatus
     customer: CustomerOut
     assigned_user_id: uuid.UUID | None
+    # Who took it over (Step 7.3). None while human_handling: the agents handed it over
+    # and nobody has claimed it yet.
+    assigned_user: StaffRef | None
     last_message_at: datetime
     created_at: datetime
     # Has a message flagged as suspicious (Step 6.3), for the inbox's badge (Step 7.2).
@@ -103,7 +119,9 @@ async def list_conversations(
     """Most recent first. `flagged=true`: only those with a message flagged as suspicious
     (Step 6.3). `status` (repeat it for several): only those statuses (Step 7.2). The
     inbox shows the latest 50; paging can come when a tenant needs it."""
-    query = select(Conversation).options(selectinload(Conversation.customer))
+    query = select(Conversation).options(
+        selectinload(Conversation.customer), selectinload(Conversation.assigned_user)
+    )
     if status:
         query = query.where(Conversation.status.in_(status))
     if flagged:
@@ -168,7 +186,8 @@ async def get_conversation(
         .where(Conversation.id == conversation_id)
         .options(
             selectinload(Conversation.customer),
-            selectinload(Conversation.messages),
+            selectinload(Conversation.assigned_user),
+            selectinload(Conversation.messages).selectinload(Message.author),
             selectinload(Conversation.agent_runs),
         )
     )
@@ -314,6 +333,8 @@ class RunTrace(AgentRunOut):
 
     cost_micro_usd: int
     resumes: int
+    # Finished after a staff member took over: the answer it didn't send (Step 7.3).
+    unsent_reply: str | None
     spans: list[SpanOut]
 
 
@@ -345,6 +366,7 @@ async def get_trace(conversation_id: uuid.UUID, _: CanRead, db: TenantDb) -> lis
             **AgentRunOut.model_validate(run).model_dump(),
             cost_micro_usd=run.cost_micro_usd,
             resumes=run.resumes,
+            unsent_reply=run.unsent_reply,
             spans=spans[run.id],
         )
         for run in conversation.agent_runs

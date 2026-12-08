@@ -158,7 +158,7 @@ def test_every_role_has_an_entry() -> None:
     ("role", "allowed"),
     [
         (UserRole.VIEWER, {Permission.READ_CONVERSATIONS}),
-        (UserRole.AGENT, {Permission.READ_CONVERSATIONS, Permission.APPROVE_ACTIONS}),
+        (UserRole.AGENT, {Permission.READ_CONVERSATIONS, Permission.HANDLE_CONVERSATIONS}),
         (UserRole.ADMIN, set(Permission)),
     ],
 )

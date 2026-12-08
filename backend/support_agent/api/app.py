@@ -10,6 +10,7 @@ from support_agent.api import (
     approvals,
     auth,
     conversations,
+    handling,
     health,
     messages,
     public_conversations,
@@ -49,6 +50,7 @@ def create_app() -> FastAPI:
     app.include_router(messages.router)
     app.include_router(public_conversations.router)
     app.include_router(approvals.router)
+    app.include_router(handling.router)
     return app
 
 

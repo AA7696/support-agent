@@ -60,12 +60,12 @@ Staff log in with `POST /auth/login` (`{"email", "password"}`) and get a JWT, va
   tenant, so another tenant's rows can't be seen even by guessing ids (404, not 403).
 - The user is read from the database on every request: deactivating or demoting someone
   takes effect immediately, not when their token expires.
-- Routes ask for a permission, never a role: `Depends(require(Permission.APPROVE_ACTIONS))`.
+- Routes ask for a permission, never a role: `Depends(require(Permission.HANDLE_CONVERSATIONS))`.
 
 | Permission | admin | agent | viewer |
 |---|---|---|---|
 | `conversations:read` | ✅ | ✅ | ✅ |
-| `actions:approve` | ✅ | ✅ | ❌ |
+| `conversations:handle` (decide approvals, take over, reply, hand back, resolve) | ✅ | ✅ | ❌ |
 | `users:manage` | ✅ | ❌ | ❌ |
 
 Create staff with `uv run support-create-user` (tenant defaults to `demo-store`). It asks
@@ -194,7 +194,7 @@ curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/js
 
 - `action`: `approve`; `edit` with `amount_rupees` (refunds only, and only lower than
   asked); or `reject` with a `note`, which the agent passes on to the customer.
-- Deciding needs `actions:approve` (agent or admin); a viewer can list but gets 403.
+- Deciding needs `conversations:handle` (agent or admin); a viewer can list but gets 403.
   Deciding twice gets 409 `approval_decided`.
 - Who decided, when, what and why are stored in `approvals`; the `tool_calls` row of the
   call that ran afterwards points at it.
@@ -258,6 +258,23 @@ customer token as posting:
   and the run's `cost_micro_usd`. Prices come from `MODEL_PRICES` (US dollars per million
   input, cached-input and output tokens; gpt-5-mini by default); a model missing there is
   shown with no cost. Runs from before Step 7.2 have no spans.
+
+## Take over and hand back (Step 7.3)
+
+All need `conversations:handle`; each locks the conversation row, so two staff can't both win.
+
+| Route | What it does |
+|---|---|
+| `POST /conversations/{id}/take-over` | Claim it: `human_handling`, assigned to you, a system line for the customer. 409 `conversation_taken` (someone else's, with their name), `approval_pending`, `conversation_resolved` |
+| `POST /conversations/{id}/messages` `{"content": "…"}` | Reply as yourself; only while you hold it (409 `take_over_first`) |
+| `POST /conversations/{id}/hand-back` | Back to the AI; queues a run if the customer's last message has no answer |
+| `POST /conversations/{id}/resolve` | Close it; a new customer message reopens it with the AI |
+
+- Each change is a `message` event on the conversation's stream (and the inbox), which the
+  customer's stream passes on with the staff member's first name only.
+- A run that finishes after a takeover posts nothing: its answer is kept in
+  `agent_runs.unsent_reply` (shown in the trace) and it publishes `run` `withheld`.
+- `GET /approvals` now includes each approval's `customer` and accepts `conversation_id`.
 
 ## Windows note
 

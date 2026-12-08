@@ -8,7 +8,9 @@ customer's is 404, the same as one that doesn't exist.
 
 Customers see less than staff (D-041). No flags, no staff ids, and no agent or node
 names: a `step` event becomes a `progress` event with a sentence a customer understands
-("Checking your payments…"), and `flag` events are left out. The ids are still the
+("Checking your payments…"), and `flag` events are left out. Staff replies and system
+lines ("Asha from support joined the chat") come as `message` events with only the staff
+member's first name (Step 7.3); the customer's own messages are already on their screen. The ids are still the
 Redis stream ids, so a reconnect with `Last-Event-ID` works as it does for staff.
 """
 
@@ -20,7 +22,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -28,9 +30,23 @@ from sqlalchemy.orm import selectinload
 from support_agent.api.deps import Events, get_session_factory
 from support_agent.api.errors import NotFound
 from support_agent.api.messages import customer_bearer, find_tenant, verify_customer
-from support_agent.db.models import Conversation, ConversationStatus, Customer, MessageSender
+from support_agent.db.models import (
+    Conversation,
+    ConversationStatus,
+    Customer,
+    Message,
+    MessageSender,
+)
 from support_agent.db.session import tenant_session
-from support_agent.events import Event, ReplyEvent, RunEvent, StepEvent, now, stream_key_for
+from support_agent.events import (
+    Event,
+    MessageEvent,
+    ReplyEvent,
+    RunEvent,
+    StepEvent,
+    now,
+    stream_key_for,
+)
 
 router = APIRouter(prefix="/public/{tenant_slug}/conversations", tags=["public"])
 
@@ -43,17 +59,25 @@ RESPONSES: dict[int | str, dict[str, object]] = {
 
 
 class PublicMessage(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: uuid.UUID
     sender: MessageSender
     content: str
+    author: str | None  # a staff reply's writer, first name only (Step 7.3)
     created_at: datetime
+
+    @classmethod
+    def of(cls, message: Message) -> "PublicMessage":
+        author = message.author.name.split()[0] if message.author and message.author.name else None
+        return cls(
+            id=message.id,
+            sender=message.sender,
+            content=message.content,
+            author=author,
+            created_at=message.created_at,
+        )
 
 
 class PublicConversation(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: uuid.UUID
     status: ConversationStatus
     messages: list[PublicMessage]
@@ -83,13 +107,15 @@ PROGRESS: dict[tuple[str, str], str] = {
 }
 
 
-def for_customer(event: Event) -> RunEvent | ReplyEvent | ProgressEvent | None:
+def for_customer(event: Event) -> RunEvent | ReplyEvent | ProgressEvent | MessageEvent | None:
     """The event as the customer may see it, or None to leave it out."""
     if isinstance(event, StepEvent):
         text = PROGRESS.get((event.agent, event.node))
         return ProgressEvent(run_id=event.run_id, text=text, at=event.at) if text else None
     if isinstance(event, RunEvent | ReplyEvent):
         return event
+    if isinstance(event, MessageEvent) and event.sender != "customer":
+        return event  # a staff reply or a system line; their own are on screen already
     return None  # flags are for staff only
 
 
@@ -110,7 +136,7 @@ async def own_conversation(
         .where(Conversation.id == conversation_id, Customer.email == claims.email)
     )
     if with_messages:
-        query = query.options(selectinload(Conversation.messages))
+        query = query.options(selectinload(Conversation.messages).selectinload(Message.author))
     async with tenant_session(tenant.id, factory=factory) as session:
         conversation = await session.scalar(query)
     # Someone else's conversation looks exactly like one that doesn't exist.
@@ -131,7 +157,11 @@ async def get_conversation(
     conversation = await own_conversation(
         factory, tenant_slug, conversation_id, credentials, with_messages=True
     )
-    return PublicConversation.model_validate(conversation)
+    return PublicConversation(
+        id=conversation.id,
+        status=conversation.status,
+        messages=[PublicMessage.of(m) for m in conversation.messages],
+    )
 
 
 async def customer_stream(
@@ -152,7 +182,8 @@ async def stream_customer_events(
         Header(pattern=r"^\d+-\d+$", description="The last event id seen, on a reconnect"),
     ] = None,
 ) -> AsyncIterator[ServerSentEvent]:
-    """Live updates for the customer: `run` (status), `progress` (a sentence) and `reply`.
+    """Live updates for the customer: `run` (status), `progress` (a sentence), `reply`,
+    and `message` (a staff reply or a system line, Step 7.3).
     Replays what is still kept, then streams; pings every 15 s while idle."""
     yield ServerSentEvent(retry=RETRY_MS)
     after = last_event_id or "0"

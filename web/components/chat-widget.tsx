@@ -64,6 +64,16 @@ export function ChatWidget({ email, firstName }: Props) {
     on("run", (d) => ({ type: "run", status: d.status as RunStatus }));
     on("progress", (d) => ({ type: "progress", text: String(d.text) }));
     on("reply", (d) => ({ type: "reply", messageId: String(d.message_id), content: String(d.content) }));
+    on("message", (d) => ({
+      type: "message",
+      status: String(d.status),
+      message: {
+        id: String(d.message_id),
+        sender: d.sender === "staff" ? "staff" : "system",
+        content: String(d.content),
+        author: typeof d.author === "string" ? d.author : null,
+      },
+    }));
     source.onerror = () => dispatch({ type: "stream_lost" });
     return () => source.close();
   }, [conversationId]);
@@ -180,9 +190,15 @@ export function ChatWidget({ email, firstName }: Props) {
 }
 
 function Bubble({ message }: { message: ChatMessage }) {
+  if (message.sender === "system") {
+    return <p className="text-center text-xs text-stone-500">{message.content}</p>;
+  }
   const mine = message.sender === "customer";
   return (
-    <div className={`flex ${mine ? "justify-end" : "justify-start"}`}>
+    <div className={`flex flex-col ${mine ? "items-end" : "items-start"}`}>
+      {message.sender === "staff" && (
+        <span className="mb-0.5 text-[11px] text-stone-500">{message.author ?? "Support"} · support team</span>
+      )}
       <p
         className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 ${
           mine ? "bg-emerald-700 text-white" : "bg-white text-stone-800 shadow-sm"

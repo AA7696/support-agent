@@ -20,6 +20,8 @@ Since Step 7.1 the customer uses the store page (`web/`, Next.js): it reads prod
 
 Since Step 7.2 staff use the dashboard in the same app: it keeps their login token in an httpOnly cookie and calls support-api on their behalf. The worker saves each run's trace (every layer, model call and tool call, with time, tokens and cost) to `trace_spans`, and every conversation change also goes to a tenant-wide inbox stream that keeps the inbox current (§7).
 
+Since Step 7.3 staff act from the dashboard too: they decide approvals from a queue, take a conversation over from the AI, reply to the customer themselves and hand it back. The api posts these as messages and publishes them on the conversation's stream, so the customer's chat shows them live. A run that finishes after a takeover keeps its answer on the run instead of sending it (§7).
+
 ```mermaid
 flowchart LR
     subgraph people[People]
@@ -68,7 +70,7 @@ flowchart LR
     api -->|"message + queued run"| supportdb
     api -->|"job: run id + tenant id"| sqs
     sqs -->|"long poll"| worker
-    worker -->|"claim run + tenant's rules + customer ·<br/>save reply + trace spans + cost ·<br/>flag the message · one tool_calls row per decision"| supportdb
+    worker -->|"claim run + tenant's rules + customer ·<br/>save reply (or keep it as unsent_reply after a takeover) + trace spans + cost ·<br/>flag the message · one tool_calls row per decision"| supportdb
     worker --> agentgraph
     dev -->|question| cli --> agentgraph
     agentgraph -->|"state after every step<br/>(read back to resume)"| ckpt
@@ -82,16 +84,16 @@ flowchart LR
 
     staff -->|"/login · /dashboard (staff cookie)"| dash
     dash -->|"POST /auth/login · GET /auth/me<br/>GET /conversations (?status, ?flagged)<br/>GET /conversations/{id}(/trace)<br/>Bearer staff token from the cookie"| api
-    staff -.->|"GET /approvals · POST /approvals/{id}/decision<br/>(curl today; approval queue 7.3)"| api
-    api -->|"decision (who, when, why) ·<br/>run queued again when none pending"| supportdb
+    dash -->|"Server Actions: POST /approvals/{id}/decision ·<br/>/conversations/{id}/take-over · /messages · /hand-back · /resolve"| api
+    api -->|"decision (who, when, why) · owner, staff and system messages ·<br/>run queued again (none pending, or an unanswered message on hand back)"| supportdb
     api -->|"resume job: run id + tenant id"| sqs
     api -->|"list a run's checkpoints"| ckpt
     worker -->|"XADD: run status, steps, flag, reply<br/>+ inbox change (best effort)"| redis
-    api -->|"XADD inbox: new message, decision"| redis
+    api -->|"XADD: customer, staff and system messages (+ inbox) ·<br/>inbox: decision"| redis
     redis -->|"XREAD after Last-Event-ID"| api
     api -->|"GET /conversations/events (inbox) ·<br/>GET /conversations/{id}/events (SSE)"| dash
     dash -->|"same streams (EventSource) →<br/>router.refresh()"| staff
-    api -->|"customer SSE: run, progress, reply<br/>(no flags)"| proxy
+    api -->|"customer SSE: run, progress, reply,<br/>staff and system messages (no flags)"| proxy
     proxy -->|"same stream (EventSource)"| cust
 ```
 
@@ -267,8 +269,8 @@ sequenceDiagram
     AP->>AP: interrupt({approval_id, …}): the run stops, its state already in the checkpoints
     W->>DB: run waiting_approval · conversation needs_approval · holding reply
     W->>Q: delete the job
-    U->>A: GET /approvals (read permission): pending, oldest first
-    U->>A: POST /approvals/{id}/decision: approve, edit + amount_rupees, or reject + note (actions:approve)
+    U->>A: GET /approvals (read permission): pending, oldest first, with the customer (the dashboard's queue, 7.3)
+    U->>A: POST /approvals/{id}/decision: approve, edit + amount_rupees, or reject + note (conversations:handle)
     A->>DB: lock the run, then the approval · already decided → 409
     A->>DB: status, edited arguments, decided_by, decided_at, note
     Note over A,DB: still another approval pending for this run → done here (resumed: false)
@@ -325,6 +327,69 @@ sequenceDiagram
 
 How a trace is saved: when the worker saves a run (or pauses it), `build_trace()` turns the `AgentResult` into a tree of spans (run → triage, departments → manager turns and workers → model calls → tool calls, merge, supervisor), prices each model call from `MODEL_PRICES`, and replaces the run's `trace_spans` in the same transaction as the reply. A run paused for approval shows only triage until it finishes.
 
+### Taking over and handing back (Step 7.3)
+
+Exactly one party answers a conversation at a time. "Unclaimed" is `human_handling` with nobody assigned: the agents handed it over, or a run failed.
+
+```mermaid
+stateDiagram-v2
+    state "human_handling, nobody assigned" as unclaimed
+    state "human_handling, assigned to you" as yours
+    [*] --> ai_handling: first customer message
+    ai_handling --> needs_approval: a run pauses (policy)
+    needs_approval --> ai_handling: last approval decided → run resumes
+    ai_handling --> unclaimed: the agents hand over · a run fails
+    ai_handling --> yours: take over (a running run's reply is withheld)
+    unclaimed --> yours: take over
+    yours --> ai_handling: hand back (+ a run if the customer is unanswered)
+    unclaimed --> ai_handling: hand back
+    ai_handling --> resolved: resolve
+    yours --> resolved: resolve
+    unclaimed --> resolved: resolve
+    resolved --> ai_handling: the customer writes again
+```
+
+Two staff members click at once, and a run finishes while a person takes over:
+
+```mermaid
+sequenceDiagram
+    participant B1 as Asha's browser
+    participant B2 as Vikram's browser
+    participant N as Next.js (Server Actions)
+    participant A as support-api
+    participant DB as support DB
+    participant W as support-worker
+    participant R as Redis
+    participant C as Customer's chat
+
+    B1->>N: Take over
+    B2->>N: Take over
+    N->>A: POST /conversations/{id}/take-over · Bearer (Asha)
+    N->>A: POST /conversations/{id}/take-over · Bearer (Vikram)
+    A->>DB: SELECT … FOR UPDATE (Asha's request gets the lock)
+    Note over A,DB: Vikram's request waits for the lock
+    A->>DB: human_handling · assigned Asha · system "Asha from support joined the chat." · commit
+    A->>R: XADD message {system, status human_handling} (+ inbox)
+    A->>DB: Vikram's request reads it again: assigned to Asha
+    A-->>N: Vikram: 409 conversation_taken "Asha … is handling this conversation"
+    N-->>B2: the message, then refresh() shows Asha as the owner
+    R-->>C: message event → "Asha from support joined the chat.", phase with a person
+    W->>DB: the run that was already working saves: SELECT … FOR UPDATE → taken over
+    W->>DB: run succeeded · answer kept in agent_runs.unsent_reply · trace saved · no message
+    W->>R: XADD run {status withheld}
+    B1->>N: reply "Your refund is on its way" (shown at once, greyed: useOptimistic)
+    N->>A: POST /conversations/{id}/messages {content}
+    A->>DB: owner check · staff message with author_user_id
+    A->>R: XADD message {staff, author "Asha", status human_handling}
+    R-->>C: the reply, signed with the first name only
+    B1->>N: Hand back to AI
+    N->>A: POST /conversations/{id}/hand-back
+    A->>DB: ai_handling · owner cleared · system "You're back with our AI assistant." ·<br/>a queued run if the customer's last message has no answer
+    A->>W: (via SQS) the run, only if one was queued
+```
+
+A customer who writes while a person holds the conversation gets no run (`AGENTS_STAY_OUT`); their message is a `message` event, so the owner's page refreshes at once.
+
 ## 8. The store page and chat widget
 
 The browser never holds a token. The page's server reads the signed login cookie, mints a 10-minute customer token for each request and passes it on; the event stream is passed through as it comes.
@@ -348,11 +413,11 @@ sequenceDiagram
     B->>N: EventSource /api/chat/conversations/{id}/events (Last-Event-ID on reconnect)
     N->>A: GET /public/demo-store/conversations/{id}/events · Bearer · Last-Event-ID
     A->>R: XREAD after that id
-    R-->>A: run · step · flag · reply
-    Note over A: for the customer: flag dropped · step → progress sentence (once per run) · run, reply as they are
+    R-->>A: run · step · flag · reply · message
+    Note over A: for the customer: flag dropped · step → progress sentence (once per run) · run, reply as they are ·<br/>message: staff replies and system lines only (first name), their own are on screen already
     A-->>N: SSE
     N-->>B: SSE passed through (closes upstream when the browser leaves)
-    Note over B: reducer: queued → working (progress lines) → answered / waiting / with a person.<br/>On reload: GET …/conversations/{id} for the history, then the stream replays; replies already shown are skipped
+    Note over B: reducer: queued → working (progress lines) → answered / waiting / with a person.<br/>A message event's status says who answers next: with a person, or idle again after a hand back.<br/>On reload: GET …/conversations/{id} for the history, then the stream replays; replies already shown are skipped
 ```
 
 Someone else's conversation, or the same email's at another shop, is 404 on both routes. No login: the page's handlers answer 401 `not_logged_in` without calling support-api.
@@ -371,7 +436,7 @@ flowchart LR
     sup -->|"retry ≤ 2"| agents
     agents -->|"every tool call"| pol["policy engine<br/>tenant's rules"]
     pol -->|"allow (own orders only)"| store["store-api"]
-    pol -->|"needs_approval: pause"| human["human approval<br/>api today · dashboard queue (7.3)"]
+    pol -->|"needs_approval: pause"| human["human approval<br/>dashboard queue"]
     wk -->|"trace spans + cost"| pg
     human -->|"approve or edit → resume"| store
     wk -->|"reply, run status"| pg[("Postgres")]
@@ -380,7 +445,8 @@ flowchart LR
     redis -->|"conversation + inbox streams"| api
     api -->|"customer SSE (via the page)"| cust
     api -->|"inbox + conversation SSE, trace (via the dashboard)"| dash["Staff dashboard"]
-    dash -.->|"approve, reply, take over (7.3)"| api
+    dash -->|"approve, take over, reply, hand back"| api
+    api -->|"staff replies, system lines"| cust
 ```
 
 ---
@@ -399,3 +465,4 @@ flowchart LR
 | 6.3 | A message now needs a customer token signed by the shop's site (HS256, `aud=customer`, per-tenant secret); the customer comes from the token, and bad or missing tokens get 401 before anything is saved. The policy engine fetches the owner of any order a tool names and refuses (`not_your_order`) anything that isn't the customer's, reads included; the model sees it as `order_not_found`. Triage's `suspicious` field and a keyword backstop flag a message: the worker saves `flag_reason`, publishes a `flag` event, and every action in that run needs approval. Staff list flagged conversations with `?flagged=true`. §1 gains the token, the owner check, the flag and the filter; §2 the token check and the flag; §3 the flag; §5 the owner check; §8 the token. |
 | 7.1 | The customer now uses the store page in `web/` (Next.js). Its server reads products (new store-api `GET /products`) and the customer's orders with the store token, and its route handlers pass chat traffic on to support-api with a customer token minted per request, so the browser holds no token. New customer routes `GET /public/{slug}/conversations/{id}` and `/events`; the customer's stream drops flags and turns steps into sentences. §1 gains the web app and its arrows (the customer stream is now built); new §8 shows the page, the proxy and the filtered stream; old §8 renumbered §9, where the widget's arrows are now built (the dashboard stays for 7.2). |
 | 7.2 | Staff now use the dashboard in `web/`: a login Server Action keeps the staff JWT in an httpOnly cookie, `proxy.ts` sends anyone without it to `/login`, and the pages call support-api with it. The worker saves each run's trace to the new `trace_spans` table (layers, model calls with timing and tokens, tool calls with the policy decision) and prices it from `MODEL_PRICES` into `agent_runs.cost_micro_usd`. Every conversation event, a new customer message and a staff decision also go to a tenant inbox stream, served as `GET /conversations/events`. `GET /conversations` gains `status` filters and a `flagged` field; `GET /conversations/{id}/trace` is new. §1 gains the dashboard, the trace and the inbox stream; §7 is redrawn as the dashboard flow (it was the plain staff request); §9's dashboard arrows are now built (approvals and replies stay for 7.3). |
+| 7.3 | Staff now act from the dashboard: an approval queue (`/dashboard/approvals`, also on each conversation's page) decides through `POST /approvals/{id}/decision`, which now needs `conversations:handle`; new `POST /conversations/{id}/take-over`, `/messages`, `/hand-back` and `/resolve` lock the conversation row so two staff can't both win. Each change posts a system or staff message and publishes a new `message` event on the conversation's stream (customer messages too), which reaches the customer's chat (first names only), the staff page and the inbox. The worker locks the same row before saving: after a takeover it keeps the answer in `agent_runs.unsent_reply` and publishes `run withheld` instead of posting. Hand back queues a run if the customer is unanswered. §1's staff decision arrow is now built and solid, with the new routes; §6 names the new permission; §7 gains the ownership state diagram and the takeover sequence; §8 the message events; §9's dashboard arrows are now built. |

@@ -54,7 +54,8 @@ async def test_the_customer_reads_their_conversation(
         ("ai", "It's on its way."),
     ]
     # Customers see no staff-only fields.
-    assert set(body["messages"][0]) == {"id", "sender", "content", "created_at"}
+    assert set(body["messages"][0]) == {"id", "sender", "content", "author", "created_at"}
+    assert body["messages"][0]["author"] is None
 
 
 @pytest.mark.parametrize(

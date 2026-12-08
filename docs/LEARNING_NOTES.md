@@ -1014,3 +1014,33 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 8. Why does a new inbox connection start from the stream's newest id rather than Redis's `$`?
 9. `proxy.ts` lets a request through when the cookie exists. Why is that safe, and what stops a forged cookie?
 10. How does the staff token reach support-api when the inbox's `EventSource` connects, and why can't page scripts read it?
+
+## Step 7.3: Approval queue and take over
+
+**What was built:** staff can now act, not only watch. A queue of actions waiting for approval (the AI's reason and the policy rule on every card) lets them approve, lower a refund or reject with a note. On a conversation's page they can take it over from the AI, reply to the customer themselves, hand it back or resolve it. The customer sees each change in the chat as it happens.
+
+**Who answers, at every moment.** A handoff design starts with one rule: exactly one party owns the conversation, and everyone can see who. The status and `assigned_user_id` together say it: the AI, a paused run, *nobody* (the agents gave up: "Unclaimed"), or one named person. Taking over is claiming. The customer is told every time ("Asha from support joined the chat"), so they never wonder whether they're talking to a bot.
+
+**Conflicts: compare-and-set under a row lock.** Two people click "Take over" in the same second. Each request reads the row and decides on what it read, so without care both see "nobody holds it" and both win. The fix is to make reading and writing one step: `SELECT … FOR UPDATE` locks the row, the second request waits until the first commits, then reads the new value and gets a 409 with the winner's name. The test proved it: without the lock the race test failed 2 times out of 3. The alternative, a `version` column checked on write ("optimistic concurrency"), suits forms where people edit many fields; here one field decides, so a lock is simpler. Race tests need real, separate connections: in the usual rolled-back test transaction every request shares one connection, and locks never wait.
+
+**The AI is a concurrent user too.** A run that started before the takeover is still working. The worker now locks the same conversation row before posting its reply; if someone took over, the answer is kept on the run (`unsent_reply`, shown in the trace as "Not sent") and no message goes out. Cancelling the run would be harder (a cancel check inside the graph) and wouldn't help much: its tools may already have run.
+
+**Optimistic UI, and where not to use it.** Optimistic means showing the result before the server confirms it, and quietly undoing it if the server says no. React 19's `useOptimistic` gives you a temporary state that lives only while an action runs; when the action ends, the real data (here, the page re-rendered by `refresh()`) takes over, or the temporary item simply disappears. It fits actions that almost always succeed, like a reply in your own conversation. It doesn't fit actions a colleague can beat you to: "Approved ✓" taken back a second later is worse than a short wait. So decisions and takeovers wait for the server with their buttons disabled, and only replies are optimistic.
+
+**Server Actions for changes.** The browser posts to this site; the action sends the request on with the staff token from the httpOnly cookie, then calls `refresh()` so the page renders again with the API's data. Next.js checks a Server Action's Origin, which covers CSRF. The API still checks the permission on every call: hiding a button is a convenience, not security.
+
+**Hand back without repeating.** Handing back starts a run only if the customer's last message has no answer yet, and only if no run is still going. Always starting one would make the AI answer something a person already answered.
+
+**Events carry the new status.** Staff replies and system lines go out as `message` events with the conversation's status after the change. The customer's chat uses the status to know who answers next. One small field saves the chat from guessing, or from fetching the conversation again.
+
+### Test yourself
+1. What exactly does "taking over" change in the database, and how is "Unclaimed" different from "Asha has it"?
+2. Two staff click "Take over" at the same moment. Walk through what each request does with `SELECT … FOR UPDATE`. What does the loser see?
+3. Why can't the race test use the usual rolled-back test connection?
+4. A run is working when Asha takes over. What does the worker do when it finishes, and why not cancel the run instead?
+5. What does `useOptimistic` do when the action fails, and when it succeeds? Where does the "real" message come from afterwards?
+6. Why are replies optimistic but approvals not?
+7. The Approve button is hidden from viewers. Why is that not enough on its own, and what stops a viewer who posts the request by hand?
+8. When does hand back queue a new run, and why not always?
+9. Why is taking over refused while the conversation is `needs_approval`?
+10. Why do `message` events carry the conversation's status?

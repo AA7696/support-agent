@@ -48,6 +48,7 @@ RunStatus = Literal[
     "answered",
     "handed_over",
     "waiting_approval",  # paused until a person decides (Step 6.2)
+    "withheld",  # finished after a staff member took over: its reply wasn't sent (Step 7.3)
     "will_retry",
     "failed",
 ]
@@ -95,6 +96,21 @@ class FlagEvent(BaseModel):
     at: datetime = Field(default_factory=now)
 
 
+class MessageEvent(BaseModel):
+    """A message the api saved (Step 7.3): a customer's, a staff member's reply, or a
+    system line such as "Asha from support joined the chat". `author` is the staff
+    member's first name, the most a customer sees of them. `status` is the conversation's
+    status after the change, so a chat can tell who answers next."""
+
+    type: Literal["message"] = "message"
+    message_id: uuid.UUID
+    sender: Literal["customer", "staff", "system"]
+    content: str
+    author: str | None = None
+    status: str
+    at: datetime = Field(default_factory=now)
+
+
 class InboxEvent(BaseModel):
     """Something changed in a conversation (Step 7.2), on the tenant's inbox stream: the
     staff inbox fetches the list again. `change` says what: a customer `message`, a `run`
@@ -107,12 +123,9 @@ class InboxEvent(BaseModel):
     at: datetime = Field(default_factory=now)
 
 
-Event = Annotated[
-    RunEvent | StepEvent | ReplyEvent | FlagEvent | InboxEvent, Field(discriminator="type")
-]
-event_adapter: TypeAdapter[RunEvent | StepEvent | ReplyEvent | FlagEvent | InboxEvent] = (
-    TypeAdapter(Event)
-)
+AnyEvent = RunEvent | StepEvent | ReplyEvent | FlagEvent | MessageEvent | InboxEvent
+Event = Annotated[AnyEvent, Field(discriminator="type")]
+event_adapter: TypeAdapter[AnyEvent] = TypeAdapter(Event)
 
 # What the graph calls after each node finishes: (agent label, node name).
 StepCallback = Callable[[str, str], Awaitable[None]]
@@ -146,6 +159,8 @@ def inbox_event_for(conversation_id: uuid.UUID, event: Event) -> InboxEvent | No
         return InboxEvent(conversation_id=conversation_id, change="run", status=event.status)
     if isinstance(event, ReplyEvent | FlagEvent):
         return InboxEvent(conversation_id=conversation_id, change=event.type)
+    if isinstance(event, MessageEvent):
+        return InboxEvent(conversation_id=conversation_id, change="message", status=event.status)
     return None
 
 

@@ -635,7 +635,7 @@ async def test_opening_an_approval_again_finds_the_same_row(
 
 async def test_a_pause_for_a_run_no_longer_running_changes_nothing(flow: Flow) -> None:
     # The run is still queued (never claimed): another worker's business, not this one's.
-    assert await flow.handler.pause(flow.tenants.a.tenant.id, flow.run_id) is None
+    assert await flow.handler.pause(flow.tenants.a.tenant.id, flow.run_id) == (False, None)
     run = await flow.get(AgentRun, flow.run_id)
     assert run.status == AgentRunStatus.QUEUED
     assert [m for m in await flow.all(Message) if m.sender == MessageSender.AI] == []

@@ -40,7 +40,7 @@ from support_agent.db.models import (
     Tenant,
 )
 from support_agent.db.session import all_tenants_session, tenant_session
-from support_agent.events import InboxEvent
+from support_agent.events import MessageEvent
 from support_agent.queue import Job, JobQueue
 
 logger = logging.getLogger(__name__)
@@ -172,9 +172,16 @@ async def post_message(
             message_id=message.id,
             agent_run_id=run.id if run else None,
         )
-        if inbox is not None:  # staff see the new message at once (Step 7.2)
-            await inbox.publish_inbox(
-                tenant.id, InboxEvent(conversation_id=conversation.id, change="message")
+        if inbox is not None:  # staff see the new message at once (Steps 7.2 and 7.3)
+            await inbox.publish(
+                tenant.id,
+                conversation.id,
+                MessageEvent(
+                    message_id=message.id,
+                    sender="customer",
+                    content=message.content,
+                    status=conversation.status.value,
+                ),
             )
         if run is None:
             return accepted

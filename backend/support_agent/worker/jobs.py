@@ -103,6 +103,7 @@ logger = logging.getLogger(__name__)
 Outcome = Literal[
     "answered",  # the reply is saved and the job deleted
     "waiting_approval",  # paused for a person: holding reply saved, job deleted
+    "withheld",  # finished, but a staff member had taken over: reply kept, not posted
     "already_done",  # the run had finished (or doesn't exist): job deleted, nothing run
     "busy",  # another worker is running it right now: job left for later
     "will_retry",  # the agents failed: job left, SQS delivers it again
@@ -237,16 +238,19 @@ class JobHandler:
             )
             return "failed" if last else "will_retry"
         if result.stop_reason == "waiting_approval":
-            message_id = await self.pause(job.tenant_id, job.agent_run_id, result)
+            paused, message_id = await self.pause(job.tenant_id, job.agent_run_id, result)
             if message_id is not None:
                 await publish(
                     ReplyEvent(run_id=run_id, message_id=message_id, content=HOLDING_REPLY)
                 )
+            if paused:
                 await publish(RunEvent(run_id=run_id, status="waiting_approval"))
             await self.queue.delete(received.receipt_handle)
             logger.info("Run %s: waiting for %s", job.agent_run_id, result.waiting_for)
             return "waiting_approval"
         saved, message_id = await self.save(job.tenant_id, job.agent_run_id, result)
+        if saved == "withheld":
+            await publish(RunEvent(run_id=run_id, status="withheld", resumed=result.resumed))
         if message_id is not None:  # saved by this worker, so announced by it
             await publish(ReplyEvent(run_id=run_id, message_id=message_id, content=result.answer))
             status = "answered" if result.stop_reason == "answered" else "handed_over"
@@ -364,37 +368,76 @@ class JobHandler:
 
     async def pause(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult | None = None
-    ) -> uuid.UUID | None:
+    ) -> tuple[bool, uuid.UUID | None]:
         """The run waits for people: its status, the conversation's, and a holding reply
-        for the customer, all or nothing. Returns the reply's id, or None if the run had
-        already left "running" (another worker got there first)."""
+        for the customer, all or nothing. Returns whether this worker paused it (False if
+        the run had already left "running": another worker got there first) and the
+        holding reply's id. No reply, and the status stays, if a staff member has taken
+        over (Step 7.3): they are talking to the customer, and see the approval anyway."""
         async with tenant_session(tenant_id, factory=self.sessions) as session:
             run = await session.get_one(AgentRun, run_id)
             if run.status != AgentRunStatus.RUNNING:
-                return None
-            conversation = await session.get_one(Conversation, run.conversation_id)
+                return False, None
+            conversation = await self.locked_conversation(session, run.conversation_id)
             run.status = AgentRunStatus.WAITING_APPROVAL
-            conversation.status = ConversationStatus.NEEDS_APPROVAL
-            conversation.last_message_at = func.now()
-            # Not tied to the run: its one reply (messages.agent_run_id is unique) is the
-            # real answer, posted after the decision.
-            holding = Message(
-                conversation_id=conversation.id, sender=MessageSender.AI, content=HOLDING_REPLY
-            )
-            session.add(holding)
+            holding = None
+            if not taken_over(conversation):
+                conversation.status = ConversationStatus.NEEDS_APPROVAL
+                conversation.last_message_at = func.now()
+                # Not tied to the run: its one reply (messages.agent_run_id is unique) is
+                # the real answer, posted after the decision.
+                holding = Message(
+                    conversation_id=conversation.id,
+                    sender=MessageSender.AI,
+                    content=HOLDING_REPLY,
+                )
+                session.add(holding)
             if result is not None:
                 await self.write_trace(session, run, result)
             await session.commit()
-            return holding.id
+            return True, holding.id if holding else None
+
+    async def withhold(
+        self, session: AsyncSession, run: AgentRun, result: AgentResult
+    ) -> tuple[Outcome, None]:
+        """A staff member took over while the run worked (Step 7.3): the run is done, and
+        its answer stays on the run for them to read, but the customer doesn't get it."""
+        if run.status == AgentRunStatus.SUCCEEDED:  # another worker finished it first
+            return "already_done", None
+        run.status = AgentRunStatus.SUCCEEDED
+        run.finished_at = func.now()
+        run.error = None
+        run.unsent_reply = result.answer
+        run.input_tokens, run.output_tokens = result.input_tokens, result.output_tokens
+        if result.resumed:
+            run.resumes += 1
+        await self.write_trace(session, run, result)
+        await session.commit()
+        return "withheld", None
+
+    async def locked_conversation(
+        self, session: AsyncSession, conversation_id: uuid.UUID
+    ) -> Conversation:
+        """The conversation, locked until the commit (Step 7.3). A staff member taking over
+        locks it too, so either the takeover comes first and the run sees it, or the
+        reply is saved first and the takeover comes after it: never both at once."""
+        conversation = await session.scalar(
+            select(Conversation).where(Conversation.id == conversation_id).with_for_update()
+        )
+        assert conversation is not None  # the run's foreign key
+        return conversation
 
     async def save(
         self, tenant_id: uuid.UUID, run_id: uuid.UUID, result: AgentResult
     ) -> tuple[Outcome, uuid.UUID | None]:
         """The reply, the run's result and the conversation's status, all or nothing.
-        Returns the outcome and the reply's id (None if another worker saved first)."""
+        Returns the outcome and the reply's id (None if another worker saved first, or if
+        a staff member took over meanwhile: then the answer is kept, not posted)."""
         async with tenant_session(tenant_id, factory=self.sessions) as session:
             run = await session.get_one(AgentRun, run_id)
-            conversation = await session.get_one(Conversation, run.conversation_id)
+            conversation = await self.locked_conversation(session, run.conversation_id)
+            if taken_over(conversation):
+                return await self.withhold(session, run, result)
             reply = Message(
                 conversation_id=conversation.id,
                 sender=MessageSender.AI,
@@ -473,6 +516,14 @@ class JobHandler:
             else:
                 run.status = AgentRunStatus.QUEUED
             await session.commit()
+
+
+def taken_over(conversation: Conversation) -> bool:
+    """A staff member is answering this conversation themselves (Step 7.3)."""
+    return (
+        conversation.status == ConversationStatus.HUMAN_HANDLING
+        and conversation.assigned_user_id is not None
+    )
 
 
 def decision_of(approval: Approval) -> ApprovalDecision:

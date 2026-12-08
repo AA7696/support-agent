@@ -49,6 +49,12 @@ export function RunTraceView({ run, index }: { run: RunTrace; index: number }) {
         </span>
       </header>
       {run.error && <p className="bg-rose-50 px-4 py-2 text-xs text-rose-700">{run.error}</p>}
+      {run.unsent_reply && (
+        <div className="border-b border-stone-200 bg-violet-50 px-4 py-2 text-xs text-violet-900">
+          <p className="font-medium">Not sent: a staff member took over before this run finished.</p>
+          <p className="mt-1 whitespace-pre-wrap text-violet-800">{run.unsent_reply}</p>
+        </div>
+      )}
       {root ? (
         <div className="py-1 text-xs">
           <ColumnHeads />

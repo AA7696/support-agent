@@ -11,13 +11,15 @@ from support_agent.db.models import UserRole
 
 class Permission(StrEnum):
     READ_CONVERSATIONS = "conversations:read"
-    APPROVE_ACTIONS = "actions:approve"  # refunds etc. waiting for a person (Step 6.2)
+    # Act on conversations: decide approvals (Step 6.2), take over, reply, hand back and
+    # resolve (Step 7.3). One permission: no role needs one without the others (D-043).
+    HANDLE_CONVERSATIONS = "conversations:handle"
     MANAGE_USERS = "users:manage"
 
 
 ROLE_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {
     UserRole.VIEWER: frozenset({Permission.READ_CONVERSATIONS}),
-    UserRole.AGENT: frozenset({Permission.READ_CONVERSATIONS, Permission.APPROVE_ACTIONS}),
+    UserRole.AGENT: frozenset({Permission.READ_CONVERSATIONS, Permission.HANDLE_CONVERSATIONS}),
     UserRole.ADMIN: frozenset(Permission),  # everything
 }
 

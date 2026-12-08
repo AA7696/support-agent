@@ -22,11 +22,10 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 
-from support_agent.api.conversations import CanRead
-from support_agent.api.deps import InboxPublisher, TenantDb, get_queue, require
+from support_agent.api.conversations import CanHandle, CanRead, CustomerOut
+from support_agent.api.deps import InboxPublisher, TenantDb, get_queue
 from support_agent.api.errors import Conflict, NotFound, ServiceUnavailable, Unprocessable
 from support_agent.approvals import edited_refund
-from support_agent.auth.permissions import Permission
 from support_agent.db.models import (
     AgentRun,
     AgentRunStatus,
@@ -34,7 +33,7 @@ from support_agent.db.models import (
     ApprovalStatus,
     Conversation,
     ConversationStatus,
-    User,
+    Customer,
 )
 from support_agent.events import InboxEvent
 from support_agent.policy import REFUND_TOOL
@@ -43,8 +42,6 @@ from support_agent.queue import Job, JobQueue
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
-
-CanApprove = Annotated[User, Depends(require(Permission.APPROVE_ACTIONS))]
 
 
 class ApprovalOut(BaseModel):
@@ -65,6 +62,8 @@ class ApprovalOut(BaseModel):
     decided_at: datetime | None
     note: str | None
     created_at: datetime
+    # Whose conversation, for the queue (Step 7.3). Filled in by the list only.
+    customer: CustomerOut | None = None
 
 
 class Decision(BaseModel):
@@ -99,16 +98,27 @@ async def list_approvals(
     _: CanRead,
     db: TenantDb,
     status: ApprovalStatus = ApprovalStatus.PENDING,
+    conversation_id: uuid.UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[ApprovalOut]:
-    """Oldest first: the one that has waited longest is the next to decide."""
-    rows = await db.scalars(
-        select(Approval)
+    """Oldest first: the one that has waited longest is the next to decide. Each with
+    its customer, for the queue (Step 7.3); `conversation_id` limits it to one
+    conversation, for that conversation's page."""
+    query = (
+        select(Approval, Customer)
+        .join(Conversation, Conversation.id == Approval.conversation_id)
+        .join(Customer, Customer.id == Conversation.customer_id)
         .where(Approval.status == status)
-        .order_by(Approval.created_at, Approval.id)
-        .limit(limit)
     )
-    return [ApprovalOut.model_validate(a) for a in rows]
+    if conversation_id is not None:
+        query = query.where(Approval.conversation_id == conversation_id)
+    rows = await db.execute(query.order_by(Approval.created_at, Approval.id).limit(limit))
+    return [
+        ApprovalOut.model_validate(approval).model_copy(
+            update={"customer": CustomerOut.model_validate(customer)}
+        )
+        for approval, customer in rows
+    ]
 
 
 @router.post(
@@ -125,7 +135,7 @@ async def list_approvals(
 async def decide(
     approval_id: uuid.UUID,
     body: Decision,
-    user: CanApprove,
+    user: CanHandle,
     db: TenantDb,
     queue: Annotated[JobQueue, Depends(get_queue)],
     inbox: InboxPublisher,
