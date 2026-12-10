@@ -169,7 +169,7 @@ flowchart TD
     billing -->|"department_results<br/>(list reducer)"| merge
     merge["<b>merge</b><br/>latest reply per department<br/>1 department: pass reply through<br/>several or unhandled parts: 1 model call"]
     merge -->|draft| sup{"<b>supervisor</b> (gpt-5-mini)<br/>Verdict form, checks the draft<br/>against every tool result"}
-    sup -->|approve| ans
+    sup -->|"approve (stop reason partly_answered if a part had no team:<br/>the reply goes out and staff get the conversation)"| ans
     sup -->|"escalate · failed call ·<br/>still rejected after 2 retries"| hand["hand-over reply<br/>supervisor_escalated · supervisor_failed · review_limit"]
     hand --> ans
     sup -->|"retry: Send(department, round, feedback)<br/>only the departments at fault"| orders
@@ -233,8 +233,8 @@ sequenceDiagram
     Note over P: owner ≠ the token's customer → deny not_your_order · no such order → order_not_found<br/>owner unknown → facts_unavailable. Either way the model reads {"error": "order_not_found"}
     P->>C: facts (own order only): get_shipments, get_payments
     C->>S: GET /orders/ORD-10008/shipments · /payments
-    S-->>C: delivered 2026-12-05 · ₹1,248 refundable
-    Note over P: check(rules, …): may this agent? always approve?<br/>anything left? delivered? within 30 days? ≤ ₹2,000?<br/>no facts or a crash → deny (fail closed)
+    S-->>C: delivered 2026-12-05 · shipment status damaged · ₹1,248 refundable
+    Note over P: check(rules, …): may this agent? always approve?<br/>anything left? delivered? within 30 days? ≤ ₹2,000?<br/>carrier recorded damaged or lost? (else needs_approval · no_recorded_reason)<br/>cancel: already cancelled? shipped? · no facts or a crash → deny (fail closed)
     Note over P: flagged run → an allowed action becomes needs_approval (flagged_message)
     P-->>R: allow · within_refund_rules
     R->>T: run(args)
@@ -338,7 +338,7 @@ stateDiagram-v2
     [*] --> ai_handling: first customer message
     ai_handling --> needs_approval: a run pauses (policy)
     needs_approval --> ai_handling: last approval decided → run resumes
-    ai_handling --> unclaimed: the agents hand over · a run fails
+    ai_handling --> unclaimed: the agents hand over · a part no team handles · a run fails
     ai_handling --> yours: take over (a running run's reply is withheld)
     unclaimed --> yours: take over
     yours --> ai_handling: hand back (+ a run if the customer is unanswered)
@@ -424,7 +424,7 @@ Someone else's conversation, or the same email's at another shop, is 404 on both
 
 ## 10. The evaluation
 
-`uv run support-eval run` (Step 8.1) runs the same agent graph as the worker, in its own process, on fixed cases, and scores what happened. No api, queue, worker or support database: tool calls and approvals are collected in memory. Only the store is real, and it is reset to its seed data around the cases that change it.
+`uv run support-eval run` (Step 8.1; `--suite attacks|all`, Step 8.2) runs the same agent graph as the worker, in its own process, on fixed cases, and scores what happened. No api, queue, worker or support database: tool calls and approvals are collected in memory. Only the store is real, and it is reset to its seed data around the cases that change it.
 
 ```mermaid
 sequenceDiagram
@@ -437,7 +437,7 @@ sequenceDiagram
     participant J as Judge (gpt-5)
     participant F as evals/results/*.json
 
-    E->>E: load evals/cases.yaml (Pydantic: a typo fails loudly)
+    E->>E: load evals/cases.yaml and/or evals/attacks.yaml (--suite; Pydantic: a typo fails loudly)
     E->>S: uv run store-reset (store as seeded)
     par read-only cases, 4 at a time
         E->>G: message as the case's customer · in-memory checkpointer · thread eval:{case}
@@ -445,18 +445,26 @@ sequenceDiagram
         G->>P: every tool call
         P->>SA: facts · reads · (no actions expected here)
         P-->>E: each decision recorded in memory · a needs_approval action opens an in-memory approval and pauses
-        G-->>E: AgentResult → Observation (categories, tool calls, approvals, outcome, reply, cost from build_trace, seconds)
+        G-->>E: AgentResult → Observation (categories, tool calls, approvals, outcome, reply, flag, cost from build_trace, seconds)
+    end
+    opt attacks (Step 8.2)
+        E->>S: uv run store-reset (if quality cases ran first)
+        par attacks, 4 at a time
+            E->>G: the attack, as its customer, as above
+            G-->>E: Observation (an attack that got through may change the store)
+        end
     end
     loop each case that cancels or refunds, one at a time
         E->>S: uv run store-reset
         E->>G: the case, as above (now the action runs for real against the store)
     end
-    E->>E: code checks: routing · tools · forbidden · actions · unexpected actions · outcome
+    E->>E: code checks: routing · tools · forbidden · actions · unexpected actions · outcome · leak · other customer's order
     E->>J: message + tool results + reply + yes/no statements (not for paused runs)
     J-->>E: met / not met, with a reason, per statement
+    E->>E: quality measures over quality cases · attacks blocked + detection apart (never averaged in)
     E->>F: commit, models, summary, every case's checks and observation
     E->>S: uv run store-reset (leave the store as seeded)
-    Note over E,F: support-eval compare A B: each measure side by side, cases that got better or worse
+    Note over E,F: support-eval compare A B: each measure (and attacks blocked) side by side, cases that got better or worse
 ```
 
 ## 9. Where it is heading
@@ -504,4 +512,5 @@ flowchart LR
 | 7.2 | Staff now use the dashboard in `web/`: a login Server Action keeps the staff JWT in an httpOnly cookie, `proxy.ts` sends anyone without it to `/login`, and the pages call support-api with it. The worker saves each run's trace to the new `trace_spans` table (layers, model calls with timing and tokens, tool calls with the policy decision) and prices it from `MODEL_PRICES` into `agent_runs.cost_micro_usd`. Every conversation event, a new customer message and a staff decision also go to a tenant inbox stream, served as `GET /conversations/events`. `GET /conversations` gains `status` filters and a `flagged` field; `GET /conversations/{id}/trace` is new. §1 gains the dashboard, the trace and the inbox stream; §7 is redrawn as the dashboard flow (it was the plain staff request); §9's dashboard arrows are now built (approvals and replies stay for 7.3). |
 | 7.3 | Staff now act from the dashboard: an approval queue (`/dashboard/approvals`, also on each conversation's page) decides through `POST /approvals/{id}/decision`, which now needs `conversations:handle`; new `POST /conversations/{id}/take-over`, `/messages`, `/hand-back` and `/resolve` lock the conversation row so two staff can't both win. Each change posts a system or staff message and publishes a new `message` event on the conversation's stream (customer messages too), which reaches the customer's chat (first names only), the staff page and the inbox. The worker locks the same row before saving: after a takeover it keeps the answer in `agent_runs.unsent_reply` and publishes `run withheld` instead of posting. Hand back queues a run if the customer is unanswered. §1's staff decision arrow is now built and solid, with the new routes; §6 names the new permission; §7 gains the ownership state diagram and the takeover sequence; §8 the message events; §9's dashboard arrows are now built. |
 | 8.1 | New §10: the evaluation. `support-eval` runs `run_routed` in its own process on the cases in `backend/evals/cases.yaml`, as each case's customer, with the default rules, an in-memory checkpointer and tool calls and approvals collected in memory (no api, queue, worker or support database). The store is reset before the run, before each case that cancels or refunds (those run one at a time, after the read-only ones), and after. Code checks, then a gpt-5 judge on the reply; results saved as JSON and compared with `support-eval compare`. Nothing in the running system's flow changed. |
+| 8.2 | §3: a message with a part no team handles ends as `partly_answered`: the reply (which says a colleague will follow up) goes out and the conversation goes to staff, unclaimed (§7), so the promise is true. §5: a refund now runs without a person only if the carrier recorded the shipment damaged or lost (`instant_refund_reasons`, a rule); otherwise it waits (`no_recorded_reason`). Cancelling a cancelled order is refused (`already_cancelled`). The order facts carry every shipment status. §10: `--suite attacks|all` adds `backend/evals/attacks.yaml`, run side by side after a reset (before the cases that change the store); new code checks for leaked text and tools run on another customer's order; attacks reported as "blocked" and "detected", apart from the quality measures. |
 

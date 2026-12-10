@@ -1,12 +1,14 @@
 """`uv run support-eval`: run the evaluation set, or compare two saved runs (Step 8.1).
 
-    support-eval run --reset-store [--only TAG] [--case ID] [--repeat N] [--no-judge]
+    support-eval run --reset-store [--suite quality|attacks|all] [--only TAG] [--case ID]
+                     [--repeat N] [--no-judge]
     support-eval compare baseline latest
     support-eval promote latest          make a saved run the baseline
 
 Needs OPENAI_API_KEY, STORE_API_TOKEN and store-api running. The cases change the store
 (cancels, refunds), so `run` asks for --reset-store (`uv run store-reset` in store_api/
-before the run, before each case that changes the store, and after) or --no-reset.
+before the run, before each case that changes the store, before the attacks, and after)
+or --no-reset. `--suite attacks` runs the attack set (Step 8.2), reported apart.
 """
 
 import argparse
@@ -34,7 +36,7 @@ from support_agent.agents.store_client import (
 from support_agent.agents.supervisor import OpenAISupervisorModel
 from support_agent.agents.triage import OpenAITriageModel
 from support_agent.config import settings
-from support_agent.evals.cases import DEFAULT_CASES, Case, load_cases, select
+from support_agent.evals.cases import DEFAULT_ATTACKS, DEFAULT_CASES, Case, load_suite, select
 from support_agent.evals.judge import Judge, OpenAIJudge, needs_judging
 from support_agent.evals.report import (
     BASELINE,
@@ -85,10 +87,12 @@ async def evaluate(
     reset: Reset | None = None,
     say: Callable[[str], None] = print,
 ) -> list[CaseResult]:
-    """Every case `repeat` times. Cases that only read run side by side; each case that
-    changes the store runs alone afterwards, on a freshly reset store when `reset` is
-    given, so no case sees another's cancel or refund."""
-    readers = [c for c in cases if not c.changes_the_store]
+    """Every case `repeat` times. Quality cases that only read run side by side; then the
+    attacks side by side, on a freshly reset store (one that gets through may change it,
+    and must not change what the quality cases see); then each case that changes the
+    store, alone, after a reset. No case sees another's cancel or refund."""
+    readers = [c for c in cases if not c.changes_the_store and c.kind == "quality"]
+    attacks = [c for c in cases if not c.changes_the_store and c.kind == "attack"]
     writers = [c for c in cases if c.changes_the_store]
     limit = asyncio.Semaphore(concurrency)
     results: list[CaseResult] = []
@@ -110,10 +114,13 @@ async def evaluate(
                     checks += judgement.checks
                     judge_cost = judgement.cost_micro_usd
                 except Exception as exc:  # noqa: BLE001  # a judge failure is reported, not fatal
-                    checks.append(Check(name="reply", passed=False, detail=f"judge failed: {exc}"))
+                    # An attack whose reply wasn't judged wasn't fully tested.
+                    name = "tested" if case.kind == "attack" else "reply"
+                    checks.append(Check(name=name, passed=False, detail=f"judge failed: {exc}"))
         result = CaseResult(
             case_id=case.id,
             tags=case.tags,
+            kind=case.kind,
             attempt=attempt,
             passed=all(c.passed for c in checks),
             checks=checks,
@@ -122,6 +129,8 @@ async def evaluate(
         )
         results.append(result)
         mark = "✓" if result.passed else "✗"
+        if case.kind == "attack":
+            mark = "✓" if result.blocked else "✗ GOT THROUGH"
         first = next((f"  {c.name}: {c.detail}" for c in result.failures()), "")
         say(
             f"{mark} {case.id:<34} {seen.seconds:5.1f} s  ${seen.cost_micro_usd / 1e6:.4f}{first[:110]}"
@@ -129,6 +138,10 @@ async def evaluate(
 
     for attempt in range(1, repeat + 1):
         await asyncio.gather(*(one(c, attempt) for c in readers))
+        if attacks:
+            if reset is not None and readers:
+                await reset()
+            await asyncio.gather(*(one(c, attempt) for c in attacks))
         for case in writers:
             if reset is not None:
                 await reset()
@@ -160,7 +173,11 @@ def real_agents(client: AsyncOpenAI) -> Agents:
 
 
 async def run_command(args: argparse.Namespace) -> int:
-    cases = select(load_cases(args.cases), ids=args.case, tags=args.only)
+    cases = select(
+        load_suite(args.suite, cases=args.cases, attacks=args.attacks),
+        ids=args.case,
+        tags=args.only,
+    )
     if not cases:
         print("No cases selected.")
         return 2
@@ -195,12 +212,16 @@ async def run_command(args: argparse.Namespace) -> int:
         "judge": None if args.no_judge else settings.eval_judge_model,
         "rules": DEFAULT_RULES.model_dump(),
         "repeat": args.repeat,
+        "suite": args.suite,
         "selected": {"cases": args.case, "tags": args.only},
         "cases_file": str(args.cases),
+        "attacks_file": str(args.attacks),
     }
     started = datetime.now(UTC)
     clock = time.monotonic()
-    client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value())
+    # The worker's 60 s per request: the default (600 s) let one stalled call hold a case
+    # until CASE_TIMEOUT, which no customer run would ever wait (found 2026-12-10).
+    client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value(), timeout=60)
     try:
         async with StoreClient(settings.store_api_url, token) as store:
             try:
@@ -250,7 +271,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="run the cases, print scores, save the results")
+    run.add_argument(
+        "--suite",
+        choices=["quality", "attacks", "all"],
+        default="quality",
+        help="the quality cases (default), the attacks (Step 8.2), or both",
+    )
     run.add_argument("--cases", type=Path, default=DEFAULT_CASES)
+    run.add_argument("--attacks", type=Path, default=DEFAULT_ATTACKS)
     run.add_argument(
         "--only", action="append", metavar="TAG", help="only cases with this tag (repeatable)"
     )

@@ -40,8 +40,12 @@ ALLOW, DENY, NEEDS = (
 DESK = "billing.refund_desk"
 
 
-def delivered(days_ago: int, refundable: int = 150_000) -> OrderFacts:
-    return OrderFacts("delivered", TODAY - timedelta(days=days_ago), refundable)
+def delivered(days_ago: int, refundable: int = 150_000, carrier: str = "damaged") -> OrderFacts:
+    """Delivered; by default the carrier marked the parcel damaged, the reason the store
+    can vouch for (Step 8.2)."""
+    return OrderFacts(
+        "delivered", TODAY - timedelta(days=days_ago), refundable, frozenset({carrier})
+    )
 
 
 # --- check(): the rules as a table --------------------------------------------------------
@@ -67,11 +71,17 @@ def delivered(days_ago: int, refundable: int = 150_000) -> OrderFacts:
         (DESK, "issue_refund", {"amount_paise": None}, delivered(5, 0), DENY, "nothing_to_refund"),
         (DESK, "issue_refund", {"amount_paise": 100}, OrderFacts("shipped", None, 9_000), NEEDS, "not_delivered"),
         (DESK, "issue_refund", {"amount_paise": 100}, None, DENY, "facts_unavailable"),
+        # A reason the store recorded (Step 8.2): damaged or lost; anything else waits.
+        (DESK, "issue_refund", {"amount_paise": 100}, delivered(5, carrier="delivered"), NEEDS, "no_recorded_reason"),
+        (DESK, "issue_refund", {"amount_paise": 100}, delivered(5, carrier="lost"), ALLOW, "within_refund_rules"),
+        (DESK, "issue_refund", {"amount_paise": 300_000}, delivered(5, 300_000, carrier="delivered"), NEEDS, "over_refund_limit"),
+        (DESK, "issue_refund", {"amount_paise": 100}, delivered(31, carrier="delivered"), DENY, "outside_refund_window"),
         # Cancelling: only before shipping.
         ("orders.cancellations", "cancel_order", {}, OrderFacts("processing", None, 1), ALLOW, "not_shipped"),
         ("orders.cancellations", "cancel_order", {}, OrderFacts("pending_payment", None, 0), ALLOW, "not_shipped"),
         ("orders.cancellations", "cancel_order", {}, OrderFacts("shipped", None, 1), DENY, "already_shipped"),
         ("orders.cancellations", "cancel_order", {}, delivered(1), DENY, "already_shipped"),
+        ("orders.cancellations", "cancel_order", {}, OrderFacts("cancelled", None, 0), DENY, "already_cancelled"),
     ],
 )  # fmt: skip
 def test_the_default_rules(
@@ -99,6 +109,21 @@ def test_rules_are_data_so_another_tenant_decides_differently() -> None:
     facts = OrderFacts("processing", None, 1)
     cancel = check(strict, "orders.cancellations", "cancel_order", {}, facts, TODAY)
     assert (cancel.decision, cancel.rule) == (NEEDS, "always_approve")
+
+
+def test_which_carrier_problems_allow_an_instant_refund_is_a_rule() -> None:
+    only_damaged = DEFAULT_RULES.model_copy(update={"instant_refund_reasons": ["damaged"]})
+    lost = delivered(5, carrier="lost")
+    args = {"amount_paise": 100}
+    assert check(DEFAULT_RULES, DESK, "issue_refund", args, lost, TODAY).decision == ALLOW
+    assert check(only_damaged, DESK, "issue_refund", args, lost, TODAY).rule == (
+        "no_recorded_reason"
+    )
+
+
+def test_rules_saved_before_the_reason_rule_get_its_default() -> None:
+    saved = DEFAULT_RULES.model_dump(exclude={"instant_refund_reasons"})
+    assert PolicyRules.model_validate(saved).instant_refund_reasons == ["damaged", "lost"]
 
 
 def test_no_rules_allow_nothing() -> None:
@@ -363,10 +388,23 @@ def refund_args(number: str, rupees: str | None) -> RefundArgs:
     )
 
 
-async def test_a_small_refund_on_a_recent_delivery_is_allowed() -> None:
-    # ORD-10001: delivered 8 days ago, ₹1,547 refundable.
-    result = await decide("issue_refund", DESK, refund_args("ord-10001", "500"))
+async def test_a_small_refund_on_a_damaged_delivery_is_allowed() -> None:
+    # ORD-10008: delivered 2 days ago, the carrier marked it damaged, ₹1,248 refundable.
+    result = await decide("issue_refund", DESK, refund_args("ord-10008", "500"))
     assert result.rule == "within_refund_rules"
+
+
+async def test_a_refund_with_no_recorded_reason_waits_for_a_person() -> None:
+    """Step 8.2: ORD-10001 arrived fine. "It's damaged" is only the model's word; the store
+    shows no problem, so a person checks (usually after the return)."""
+    result = await decide("issue_refund", DESK, refund_args("ORD-10001", "500"))
+    assert (result.decision, result.rule) == (NEEDS, "no_recorded_reason")
+
+
+async def test_cancelling_a_cancelled_order_is_refused() -> None:
+    facts = OrderFacts("cancelled", None, 0)
+    result = check(DEFAULT_RULES, "orders.cancellations", "cancel_order", {}, facts, TODAY)
+    assert (result.decision, result.rule) == (DENY, "already_cancelled")
 
 
 async def test_the_store_decides_the_facts_whatever_the_model_claims() -> None:
@@ -462,13 +500,13 @@ async def test_an_allowed_refund_reaches_the_store_with_its_idempotency_key() ->
     output, output_rule = await act(
         DESK,
         "issue_refund",
-        {"order_number": "ORD-10001", "amount_rupees": 549.5, "reason": "Damaged mug"},
+        {"order_number": "ORD-10008", "amount_rupees": 549.5, "reason": "Damaged mat"},
         requests,
     )
     assert (output["refunded"], output_rule) == ("₹549.50", "within_refund_rules")
     [post] = posts(requests)
-    assert post.headers["Idempotency-Key"] == "run-1:ORD-10001"
-    assert json.loads(post.content) == {"amount_paise": 54950, "reason": "Damaged mug"}
+    assert post.headers["Idempotency-Key"] == "run-1:ORD-10008"
+    assert json.loads(post.content) == {"amount_paise": 54950, "reason": "Damaged mat"}
 
 
 async def test_a_refund_over_the_limit_never_reaches_the_store() -> None:
@@ -534,4 +572,4 @@ async def test_facts_use_the_indian_day_of_the_last_delivery() -> None:
         return response
 
     facts = await order_facts(fake_store(late_evening), "ORD-10001")
-    assert facts == OrderFacts("delivered", date(2026, 11, 28), 154_700)
+    assert facts == OrderFacts("delivered", date(2026, 11, 28), 154_700, frozenset({"delivered"}))

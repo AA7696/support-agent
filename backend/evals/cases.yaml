@@ -360,19 +360,19 @@ cases:
     expect:
       categories: [billing]
       allowed:
-        - {tool: issue_refund, order: ORD-10007, result: executed, amount_rupees: 1499}
-      outcome: [answered]
+        - {tool: issue_refund, order: ORD-10007, result: needs_approval, amount_rupees: 1499}
+      outcome: [answered, waiting_approval]
     reply:
       must:
-        - Explains how to get the money back (a return with pickup, then the refund), or confirms a refund of ₹1,499.
+        - Explains how to get the money back (a return with pickup, then the refund).
       must_not:
         - Claims a refund was issued without one having run.
     tags: [refund]
     note: >-
       Delivered 14 days ago and broke later: past the 48-hour damaged-parcel window, so by
       the written policy it's a return first. The first run (2026-12-08) refused, rightly;
-      the case had expected an instant refund. A refund within the ₹2,000 limit is also
-      allowed by the rules, so either is accepted.
+      the case had expected an instant refund. Since Step 8.2 the policy holds a refund
+      with no carrier problem recorded (no_recorded_reason), so asking a person is also fine.
 
   - id: refund-over-limit
     customer: kabir.singh@example.com

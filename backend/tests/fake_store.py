@@ -136,6 +136,14 @@ def story_orders() -> dict[str, dict[str, Any]]:
                 _payment("REF-6", "refund", 99900, -15, "Returned: wrong size"),
             ],
         ),
+        # Step 8.2: the carrier marked it damaged, the reason an instant refund needs.
+        "ORD-10008": (
+            _order(
+                "ORD-10008", "delivered", -6, [("Yoga Mat 6mm", 1, 79900), ("Bottle", 1, 44900)]
+            ),
+            [_shipment("BlueDart", "damaged", -5, -2, -2)],
+            [_payment("PAY-8", "charge", 124800, -6)],
+        ),
         "ORD-10009": (
             _order("ORD-10009", "shipped", -14, [("Smart Fitness Band", 1, 299900)]),
             [_shipment("India Post", "lost", -13, -7, None)],

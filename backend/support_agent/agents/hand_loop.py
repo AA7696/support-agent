@@ -197,6 +197,9 @@ StopReason = Literal[
     "supervisor_escalated",
     "supervisor_failed",
     "waiting_approval",  # paused until a person decides (Step 6.2); not a final answer
+    # Step 8.2: the reply answers what the teams could, and says a colleague will follow up
+    # on the parts no team handles; the conversation then goes to staff, so that's true.
+    "partly_answered",
 ]
 
 

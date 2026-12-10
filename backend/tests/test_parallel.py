@@ -248,6 +248,15 @@ async def test_a_part_no_department_handles_is_mentioned_in_the_merge() -> None:
         "role": "developer",
         "content": "No team handles: Gift cards?",
     }
+    # The reply says a colleague will help with the rest, so a person must see it (8.2).
+    assert result.stop_reason == "partly_answered"
+
+
+async def test_a_message_every_team_handles_is_simply_answered() -> None:
+    managers, _ = both_reply()
+    merge = ScriptedModel(answer("Both answered."))
+    result = await routed(FixedTriage(*TWO_PARTS), managers, ModelsByInstructions({MERGE: merge}))
+    assert result.stop_reason == "answered"
 
 
 async def test_a_department_that_hands_over_sets_the_stop_reason() -> None:

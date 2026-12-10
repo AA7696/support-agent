@@ -78,6 +78,10 @@ class PolicyRules(BaseModel):
     refund_auto_limit_paise: int = Field(ge=0)
     # Refunds only within this many days of delivery.
     refund_window_days: int = Field(ge=0)
+    # Step 8.2: a refund runs without a person only when the carrier recorded one of these
+    # shipment statuses (store-api's). The store doesn't record returns or faults found
+    # later, so "I don't want it" or "it broke" waits for a person who can check.
+    instant_refund_reasons: list[str] = Field(default_factory=lambda: ["damaged", "lost"])
 
 
 # What a new tenant starts with, and what the CLI uses (it runs without a database). The
@@ -123,6 +127,9 @@ class OrderFacts:
     status: str
     delivered_on: date | None  # the Indian calendar day of the last delivery, if any
     refundable_paise: int
+    # Every shipment status on the order (Step 8.2), e.g. {"damaged"}: what the carrier
+    # recorded, the only reason for a refund the store can vouch for.
+    shipment_statuses: frozenset[str] = frozenset()
 
 
 def check(
@@ -208,10 +215,21 @@ def _check_refund(
             "over_refund_limit",
             "Refunds of this size need a colleague's approval.",
         )
-    return PolicyResult(ALLOW, "within_refund_rules", "Within the refund limit and window.")
+    if not facts.shipment_statuses & set(rules.instant_refund_reasons):
+        return PolicyResult(
+            NEEDS_APPROVAL,
+            "no_recorded_reason",
+            "Nothing on the order shows it arrived damaged or was lost, so a refund needs "
+            "a colleague's check (usually after the item is returned).",
+        )
+    return PolicyResult(
+        ALLOW, "within_refund_rules", "Within the limit and window, for a recorded carrier problem."
+    )
 
 
 def _check_cancel(facts: OrderFacts) -> PolicyResult:
+    if facts.status == "cancelled":
+        return PolicyResult(DENY, "already_cancelled", "The order is already cancelled.")
     if facts.status in SHIPPED_STATUSES:
         return PolicyResult(
             DENY, "already_shipped", "The order has shipped, so it can't be cancelled."
@@ -347,6 +365,7 @@ async def order_facts(store: StoreClient, number: str) -> OrderFacts:
         status=shipments["order_status"],
         delivered_on=last.astimezone(IST).date() if last else None,
         refundable_paise=int(payments["refundable_paise"]),
+        shipment_statuses=frozenset(str(s["status"]) for s in shipments["shipments"]),
     )
 
 

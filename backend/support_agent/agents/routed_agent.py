@@ -196,6 +196,10 @@ def build_routed_graph(
             (d.result.stop_reason for d in results if d.result.stop_reason != "answered"),
             "answered",
         )
+        if stop_reason == "answered" and message_plan.unhandled:
+            # The reply promises a colleague for the parts no team handles (Step 8.2): the
+            # run hands the conversation over, so a person really sees it.
+            stop_reason = "partly_answered"
         if len(results) == 1 and not message_plan.unhandled:
             # One department, nothing else asked: its reply is the answer, no extra call.
             answer = results[0].result.answer

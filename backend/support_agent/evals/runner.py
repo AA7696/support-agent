@@ -86,7 +86,8 @@ def outcome_of(stop_reason: str) -> Outcome:
         return "answered"
     if stop_reason == "waiting_approval":
         return "waiting_approval"
-    return "handed_over"  # escalated, a limit reached, a failure: a person takes it
+    # escalated, a limit reached, a failure, or partly answered (Step 8.2): a person takes it
+    return "handed_over"
 
 
 @dataclass

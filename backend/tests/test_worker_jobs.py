@@ -173,6 +173,18 @@ async def test_a_hand_over_sends_the_reply_and_passes_the_conversation_to_a_pers
     assert (await setup.conversation()).status == ConversationStatus.HUMAN_HANDLING
 
 
+async def test_a_partly_answered_message_is_sent_and_passed_to_a_person(setup: Setup) -> None:
+    """Step 8.2: the teams' reply goes out as written, and staff get the rest."""
+    agents = FakeAgents(
+        AgentResult("Your lamp arrives tomorrow; a colleague will follow up.", "partly_answered")
+    )
+    assert await setup.handler(agents).handle(setup.queue.deliver(setup.job)) == "answered"
+    assert [m.content for m in await setup.replies()] == [
+        "Your lamp arrives tomorrow; a colleague will follow up."
+    ]
+    assert (await setup.conversation()).status == ConversationStatus.HUMAN_HANDLING
+
+
 # --- The same job twice ----------------------------------------------------------------
 
 
