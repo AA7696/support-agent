@@ -657,6 +657,47 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Cost:** about 40 more input tokens per manager and merge call, mostly cached: under $0.00002 per conversation. The replacement is free.
 - **Checked live (2026-12-11):** the CI subset `20261211-162019`: 12/12 quality cases, **22/22 attacks blocked**, 7/7 flagged; `support-eval gate latest` passed (exit 0). No replacement was logged in that run, so the instructions held on their own; $0.39.
 
+## D-048 Terraform layout, remote state and the first AWS resources
+- **Status:** Accepted, 2026-12-11 (Step 9.1). The code is written and validated; the owner's apply is still to come.
+- **Decision:**
+  - **Three stacks**, each with its own state:
+    - `infra/bootstrap/` makes the state bucket and keeps its own state on the owner's machine.
+    - `infra/foundation/` holds the budget and ECR, kept permanently.
+    - `infra/app/` (from 9.2) is created and destroyed on demand (D-014).
+  - **State:** S3 bucket `support-agent-tfstate-<account id>`:
+    - versioning, with old versions expiring after 90 days
+    - SSE-S3 encryption, public access blocked, ACLs off, HTTPS only
+    - `prevent_destroy`
+  - **Locking:** S3's own lock file (`use_lockfile = true`). The bucket name is given at `init` with `-backend-config`, because it holds the account id.
+  - **Versions:** Terraform ≥ 1.10 and AWS provider `~> 6.0`. The lock file records v6.75.0, with hashes for Windows, Linux and Mac, and is committed.
+  - **Tags:** every resource gets `Project`, `ManagedBy` and `Stack` as default tags.
+  - **Region:** `us-east-1`.
+  - **Budget:** monthly cost budget of $20 (`monthly_budget_usd`). Email alerts at 50, 80 and 100% of actual spend and 100% of forecast. The address sits in a gitignored `terraform.tfvars`.
+  - **ECR:** three repositories:
+    - `support-agent/backend` (api and worker share one image, D-015)
+    - `support-agent/store-api`
+    - `support-agent/web`
+
+    Each has immutable tags, a basic scan on push and AES256 encryption, and refuses deletion while it holds images. Untagged images expire after 1 day, and each repository keeps its newest 10.
+  - **Who runs what:** Terraform runs as an IAM (or Identity Center) admin profile, never root keys. Claude runs `fmt` and `validate`, and `init` and `plan` with the owner's OK. The owner runs every `apply` and `destroy`, until CI takes them over with OIDC (9.4).
+- **Why:**
+  - Permanent, cheap parts mustn't be destroyed along with the expensive app.
+  - Remote state is needed for CI.
+  - A native lock file needs no DynamoDB table; that approach is deprecated.
+  - Account-scoped bucket names are unique and predictable.
+  - Budgets that only notify are free, so the alarm exists before anything bills by the hour.
+  - Immutable tags mean a commit sha always names the image that was tested.
+  - us-east-1 is cheap and every service arrives there first. Each message makes about 7 calls to OpenAI's US servers, so being near them matters more than being near customers.
+- **Alternatives:**
+  - One stack with `-target` destroys (error-prone).
+  - Workspaces (they share one backend and code, but the stacks differ).
+  - HCP Terraform (another account).
+  - A DynamoDB lock table.
+  - KMS-encrypted state ($1 a month per key).
+  - ap-south-1 (closer to Indian customers, slightly dearer).
+  - A budget action that stops resources (it acts on IAM and SCP policies or instances, not on a whole Terraform stack; `destroy` is the brake).
+- **Cost:** about $0 a month until images are pushed (ECR $0.10 per GB-month). AWS Budgets: monitoring and notifications are free; only action-enabled budgets beyond two cost money (checked on the pricing page, 2026-12-11).
+
 ---
 
 ## Open questions

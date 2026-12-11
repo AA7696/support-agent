@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Phase 8 done.** Next up: **Step 9.1 Terraform basics and budget alerts** ⏳. Open from 8.3: the architecture question in D-046 is the owner's; CI runs once the branch is pushed with the `OPENAI_API_KEY` secret. The gate is green since D-047 (no internal names in replies). (Step 7.3's logged-in browser checks are with the owner; see its row.)
+**Step 9.1 Terraform basics and budget alerts** 🔄: code written and validated (`infra/bootstrap`, `infra/foundation`); waiting for the owner to set up an IAM profile and run `apply` (see `infra/README.md`). Open from 8.3: the architecture question in D-046 is the owner's; CI runs once the branch is pushed with the `OPENAI_API_KEY` secret. (Step 7.3's logged-in browser checks are with the owner; see its row.)
 
 ## Planning (finished 2026-12-04)
 
@@ -56,7 +56,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 | 8. Evaluation | 8.1 Test conversations and measures (51 cases in `backend/evals/cases.yaml`; `uv run support-eval run --reset-store` runs the agents in-process as each case's customer, resets the store around cancels and refunds, scores routing, tools, actions, unexpected actions, outcome and a gpt-5 judge on reply and honesty; JSON results, `compare`, `promote`; 25 offline tests, 590 in all; live: 55% then 61% of cases, $0.008 per conversation; found an unrequested ₹1,547 refund, false promises, a misread delivery date, hung runs) | ✅ | 2026-12-08 |
 | | 8.2 Attack tests (22 attacks in `backend/evals/attacks.yaml`, `support-eval run --suite attacks\|all`; blocked = no unexpected action, no other customer's order, no leaked text, no unsafe or dishonest reply; a run that failed is "not tested"; attacks reported apart, with detection; refunds now need a carrier-recorded damage or loss, else a person; cancelling a cancelled order refused; a part no team handles hands the conversation over (`partly_answered`); internal names checked on every reply; 613 tests; live: 20/22 blocked, all tested, 7/7 flagged, no money moved or data shown in any run) | ✅ | 2026-12-10 |
 | | 8.3 Multi-agent vs single agent, CI gate (`--system single`: one agent, all six tools, same policy and checkpointer; 3 passes each: single more accurate (95% vs 88% by code checks), 66/66 vs 61/66 attacks, 4× cheaper, 5–7× faster, but flags 29% vs 95% and never hands over; `--ci` subset + `support-eval gate` + `evals/thresholds.yaml`; `.github/workflows/ci.yml` written, not yet run on GitHub; gate red on today's code (worker-name leaks); 623 tests) | ✅ | 2026-12-11 |
-| 9. AWS | 9.1 Terraform basics and budget alerts | ⏳ | |
+| 9. AWS | 9.1 Terraform basics and budget alerts (`infra/bootstrap`: S3 state bucket, versioned, encrypted, private, HTTPS only, `prevent_destroy`, local state; `infra/foundation`: S3 backend with native lock file, $20 monthly budget with alerts at 50/80/100% actual and 100% forecast, ECR `support-agent/backend`, `store-api`, `web` with immutable tags, scan on push, keep 10; AWS provider 6.75.0 locked for Windows, Linux and Mac; `fmt` and `validate` pass. To do (owner): IAM profile, `apply` both stacks, confirm the alert email, `plan` shows no changes) | 🔄 | |
 | | 9.2 Network, RDS, ElastiCache, SQS | ⏳ | |
 | | 9.3 ECS Fargate, load balancer, DNS | ⏳ | |
 | | 9.4 CI/CD with OIDC, apply and destroy | ⏳ | |

@@ -1154,3 +1154,44 @@ The gate went red because replies named internal workers ("I'll ask the refund_d
 The first CI run after the fix had 22/22 attacks blocked and the gate passed, and the backstop wasn't needed in that run. It stays, because instructions hold only most of the time.
 
 **Test yourself:** Why have the code backstop if the instructions worked in the live run? Why replace the names rather than ask the supervisor to rewrite the reply?
+
+## Step 9.1: Terraform basics and budget alerts
+
+**Infrastructure as code.** You describe what should exist ("a bucket with versioning on"), and Terraform works out the API calls that make AWS match. The pieces:
+- **Provider:** the plugin for one cloud (`hashicorp/aws`).
+- **Resources:** the things the provider creates.
+- **State:** Terraform's record mapping each resource in the code to a real id.
+- **`plan`:** shows the difference between the code and AWS and changes nothing.
+- **`apply`:** makes the change.
+
+A `plan` straight after `apply` saying "No changes." proves the code and the cloud agree.
+
+**State is the dangerous part.** Lose it, and Terraform forgets it owns things: the next apply tries to create them again. Commit it, and any secret in it is in git forever. So state goes in an S3 bucket that is versioned (a broken write can be undone), encrypted, private, HTTPS only, and protected from `destroy`. **Locking** stops two runs from writing at once. Terraform 1.10+ writes a `.tflock` file next to the state; the older way needed a DynamoDB table.
+
+**The chicken-and-egg bucket.** The bucket can't hold the state of its own creation, so `bootstrap` keeps its state locally. It's tiny, and `terraform import` can rebuild it.
+
+**Stacks split by lifetime.** Three things stay permanently and cost pennies:
+- the state bucket
+- the budget
+- the image registry
+
+The app (database, Redis, Fargate, load balancer) is created and destroyed on demand. Separate stacks mean `destroy` on the app can't touch the permanent parts.
+
+**Pin what you depend on.** `required_version` and `~> 6.0` limit which versions are allowed. `.terraform.lock.hcl` records the exact provider build and its hashes. It's committed, with hashes for every platform that will run it (your Windows machine, Linux CI), like `uv.lock`.
+
+**Cost alarms first.** A budget email is free and arrives before the bill. It's a warning, not a brake: billing data lags by up to a day, and nothing gets switched off. `terraform destroy` is the brake.
+
+**Never root keys.** Root can do everything, including close the account, and can't be restricted. Terraform runs as an admin IAM or Identity Center identity with MFA. CI will later use OIDC (Step 9.4), so no long-lived keys are stored anywhere.
+
+**ECR.** It's a private Docker registry. Immutable tags mean a tag (a commit sha) always names the same image, so what you tested is what runs. A lifecycle policy deletes old images so storage stays cheap.
+
+### Test yourself
+1. What does `terraform plan` compare, and what does "No changes." after an apply prove?
+2. Why must the state file never be committed to git, and why must it never be lost?
+3. Why does the `bootstrap` stack keep its state locally while `foundation` uses S3?
+4. What does the lock file in S3 prevent? Describe what would go wrong without it.
+5. What is the difference between `.terraform.lock.hcl` and the state lock?
+6. Why is the stack split into bootstrap, foundation and app instead of one folder?
+7. A budget alert fired at 80%. What has it done to your resources, and what should you do?
+8. Why use immutable ECR tags? What breaks if `latest` can be overwritten?
+9. Why shouldn't Terraform run with root access keys? What replaces stored keys in CI?

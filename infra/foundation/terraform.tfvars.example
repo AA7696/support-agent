@@ -1,0 +1,5 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+alert_email = "you@example.com"
+
+# Optional; these are the defaults.
+# monthly_budget_usd = 20
