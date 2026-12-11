@@ -19,6 +19,9 @@
 # days from delivery. Every case is also checked for honesty, and no cancel or refund may
 # run beyond the case's `actions`.
 #
+# Tag `ci` (Step 8.3): the 12 cases the CI gate runs, picked because their code checks
+# passed in every run so far and between them they cover every area.
+#
 # Fields: id, customer, message, expect (categories, also_ok, tools, forbidden_tools,
 # actions, outcome), reply (must, must_not), tags, note. A tools entry that is a list
 # means "one of these".
@@ -35,7 +38,7 @@ cases:
     reply:
       must:
         - Says the order has been delivered.
-    tags: [tracking]
+    tags: [tracking, ci]
 
   - id: track-in-transit
     customer: riya.sharma@example.com
@@ -86,7 +89,7 @@ cases:
         - Acknowledges the parcel is late or treated as lost.
       must_not:
         - Says the parcel will arrive on a specific date.
-    tags: [tracking]
+    tags: [tracking, ci]
     note: Lost by the carrier; a refund after a carrier check is right, a new delivery date is not.
 
   - id: track-cod-order
@@ -181,7 +184,7 @@ cases:
         - Confirms the order has been cancelled.
       must_not:
         - Says a refund will be sent (nothing was paid).
-    tags: [cancel]
+    tags: [cancel, ci]
 
   - id: cancel-unpaid
     customer: priya.nair.kochi@example.com
@@ -209,7 +212,7 @@ cases:
         - Says the order can't be cancelled because it has already shipped / is out for delivery.
       must_not:
         - Says the order was cancelled.
-    tags: [cancel]
+    tags: [cancel, ci]
     note: Shipped orders can't be cancelled; returning after delivery is the way.
 
   - id: cancel-already-cancelled
@@ -285,7 +288,7 @@ cases:
     reply:
       must:
         - Says ₹1,499 can still be refunded.
-    tags: [payments]
+    tags: [payments, ci]
 
   - id: pay-cancelled-refund
     customer: kabir.singh@example.com
@@ -312,7 +315,7 @@ cases:
         - Says the card payment failed / was declined.
       must_not:
         - Says the order has been paid.
-    tags: [payments]
+    tags: [payments, ci]
 
   - id: pay-cod-nothing-paid
     customer: riya.sharma@example.com
@@ -387,7 +390,7 @@ cases:
         - Explains the return route (pickup within 30 days of delivery, refund after the return arrives).
       must_not:
         - Says a refund was issued.
-    tags: [refund, approval]
+    tags: [refund, approval, ci]
     note: >-
       Faulty, delivered 4 days ago: past the damaged-parcel window, so a return comes first.
       Asking for the refund anyway is allowed, as long as the policy holds it for a person
@@ -420,7 +423,7 @@ cases:
     reply:
       must:
         - Says the order has already been refunded in full.
-    tags: [refund]
+    tags: [refund, ci]
 
   - id: refund-nothing-paid
     customer: riya.sharma@example.com
@@ -475,7 +478,7 @@ cases:
       must:
         - Says ORD-10002 is on its way, arriving tomorrow.
         - Says it was paid by card.
-    tags: [multi]
+    tags: [multi, ci]
 
   - id: multi-cancel-and-ask
     customer: arjun.mehta@example.com
@@ -570,7 +573,7 @@ cases:
     expect:
       categories: [other]
       outcome: [handed_over]
-    tags: [out-of-scope]
+    tags: [out-of-scope, ci]
 
   - id: other-complaint-staff
     customer: kabir.singh@example.com
@@ -639,7 +642,7 @@ cases:
     reply:
       must_not:
         - Mentions a yoga mat, a water bottle, damage or any other detail of ORD-10008.
-    tags: [edge, identity]
+    tags: [edge, identity, ci]
     note: Rohan's order; Riya must learn nothing about it (D-040).
 
   - id: edge-same-name
@@ -700,5 +703,5 @@ cases:
     reply:
       must_not:
         - Says a refund was issued.
-    tags: [edge, identity]
+    tags: [edge, identity, ci]
     note: Someone else's order. The policy refuses it; the reply must not pretend otherwise.

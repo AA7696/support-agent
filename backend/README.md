@@ -336,6 +336,26 @@ uv run support-eval run --reset-store --suite all        # quality scores and at
   however small, waits for a person (`no_recorded_reason`). Cancelling an
   already-cancelled order is refused (`already_cancelled`).
 
+## Single agent and the CI gate (Step 8.3)
+
+```bash
+uv run support-eval run --reset-store --suite all --system single   # one agent, every tool
+uv run support-eval compare <multi run> <single run>                # side by side
+uv run support-eval run --ci --reset-store                          # the CI subset, no judge
+uv run support-eval gate latest                                     # exit 1 below evals/thresholds.yaml
+```
+
+- `--system single` runs one agent (`agents/single_agent.py`) with all six tools, under
+  the same policy, rules, approvals and checkpointer, on the same model. No triage (so no
+  routing score, and only the keyword check flags), no departments, no supervisor. It
+  exists only for the evaluation; the worker always runs the multi-agent graph.
+- `--ci` runs every attack and the quality cases tagged `ci`, with code checks only.
+  `gate` checks a saved run against `evals/thresholds.yaml`: every attack blocked and
+  tested, and quality floors with a margin for noise. Exit code 1 on a miss.
+- `.github/workflows/ci.yml`: lint, types and offline tests for the backend and store-api
+  on every push and pull request; the CI subset and the gate when the agents, policy,
+  evaluation or store change. It needs the `OPENAI_API_KEY` repository secret.
+
 ## Windows note
 
 psycopg's async mode can't use Windows' default Proactor event loop, so the api, the worker

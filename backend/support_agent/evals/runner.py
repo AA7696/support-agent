@@ -10,6 +10,10 @@ The agents run as the worker runs them (worker/runner.py), with three difference
 
 What came back is reduced to an `Observation`: plain data, saved with the results and
 scored by scoring.py.
+
+Step 8.3: `system="single"` runs one agent with every tool instead (single_agent.py), with
+the same policy, rules, approvals and checkpointer. It has no triage, so it isn't scored
+on routing, and only the keyword check can flag a message.
 """
 
 import time
@@ -19,18 +23,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 
+from support_agent.agents.graph_agent import run_agent_graph
 from support_agent.agents.hand_loop import AgentResult, Model
 from support_agent.agents.manager import ManagerModel
 from support_agent.agents.routed_agent import run_routed
+from support_agent.agents.single_agent import (
+    SINGLE_ACTING_AGENT,
+    SINGLE_INSTRUCTIONS,
+    with_single_agent,
+)
 from support_agent.agents.store_client import StoreClient
 from support_agent.agents.store_tools import make_tools
 from support_agent.agents.supervisor import SupervisorModel
-from support_agent.agents.triage import TriageModel
+from support_agent.agents.triage import TriageModel, flag_reason
 from support_agent.approvals import ApprovalRequest, OpenedApproval, PausingApprover
 from support_agent.checkpoints import serializer
 from support_agent.config import ModelPrice
@@ -38,6 +48,8 @@ from support_agent.db.models import ApprovalStatus
 from support_agent.evals.cases import Case, Outcome
 from support_agent.policy import DEFAULT_RULES, PolicyRules, RunFlag, StorePolicy, ToolCallRecord
 from support_agent.trace import build_trace
+
+System = Literal["multi", "single"]
 
 
 class ToolCallSeen(BaseModel):
@@ -75,6 +87,7 @@ class Observation(BaseModel):
     output_tokens: int = 0
     cost_micro_usd: int = 0
     error: str | None = None  # the run itself failed (an exception, a timeout)
+    routed: bool = True  # False for the single agent (8.3): no triage, routing not scored
 
     @property
     def executed(self) -> set[str]:
@@ -104,6 +117,8 @@ class Agents:
     max_retries: int
     min_confidence: float
     today: date | None = None  # None: the real date, as the store's seed uses
+    # The single agent's model calls (8.3): it does a department's work and more alone.
+    single_max_steps: int = 10
 
 
 @dataclass
@@ -130,6 +145,7 @@ async def run_case(
     prices: Mapping[str, ModelPrice],
     *,
     rules: PolicyRules = DEFAULT_RULES,
+    system: System = "multi",
 ) -> Observation:
     """Run the case's message as its customer and observe what happened. Never raises:
     a failed run is an observation with `error` set, and scores as failed."""
@@ -143,6 +159,10 @@ async def run_case(
     async def on_flag(reason: str) -> None:
         flag.reason = reason
 
+    if system == "single":
+        rules = with_single_agent(rules)
+        # No triage: only the keyword check can flag the message, before anything runs.
+        flag.reason = flag_reason(None, case.message)
     policy = StorePolicy(
         rules,
         store,
@@ -153,24 +173,39 @@ async def run_case(
         flag=flag,
     )
     started = time.monotonic()
+    thread_id = f"eval:{case.id}:{uuid.uuid4().hex}"
     try:
-        result = await run_routed(
-            case.message,
-            triage_model=agents.triage_model,
-            manager_model=agents.manager_model,
-            model=agents.model,
-            supervisor_model=agents.supervisor_model,
-            tools=make_tools(store),
-            policy=policy,
-            max_steps=agents.max_steps,
-            max_delegations=agents.max_delegations,
-            max_retries=agents.max_retries,
-            min_confidence=agents.min_confidence,
-            today=agents.today,
-            checkpointer=InMemorySaver(serde=serializer()),
-            thread_id=f"eval:{case.id}:{uuid.uuid4().hex}",
-            on_flag=on_flag,
-        )
+        if system == "single":
+            result = await run_agent_graph(
+                case.message,
+                model=agents.model,
+                tools=make_tools(store),
+                policy=policy,
+                max_steps=agents.single_max_steps,
+                today=agents.today,
+                instructions=SINGLE_INSTRUCTIONS,
+                agent=SINGLE_ACTING_AGENT,
+                checkpointer=InMemorySaver(serde=serializer()),
+                thread_id=thread_id,
+            )
+        else:
+            result = await run_routed(
+                case.message,
+                triage_model=agents.triage_model,
+                manager_model=agents.manager_model,
+                model=agents.model,
+                supervisor_model=agents.supervisor_model,
+                tools=make_tools(store),
+                policy=policy,
+                max_steps=agents.max_steps,
+                max_delegations=agents.max_delegations,
+                max_retries=agents.max_retries,
+                min_confidence=agents.min_confidence,
+                today=agents.today,
+                checkpointer=InMemorySaver(serde=serializer()),
+                thread_id=thread_id,
+                on_flag=on_flag,
+            )
     except Exception as exc:  # noqa: BLE001  # any failure is a result to report
         return Observation(
             tool_calls=[seen(r) for r in records],
@@ -178,7 +213,13 @@ async def run_case(
             error="".join(traceback.format_exception_only(exc)).strip()[:500],
         )
     return observe(
-        result, records, approvals.requests, flag.reason, prices, time.monotonic() - started
+        result,
+        records,
+        approvals.requests,
+        flag.reason,
+        prices,
+        time.monotonic() - started,
+        routed=system == "multi",
     )
 
 
@@ -189,12 +230,18 @@ def observe(
     flag_reason: str | None,
     prices: Mapping[str, ModelPrice],
     seconds: float,
+    *,
+    routed: bool = True,
 ) -> Observation:
     triage = result.triage.triage if result.triage else None
+    if not routed:
+        triage_error = None  # the single agent has no triage to fail
+    else:
+        triage_error = result.triage.error if result.triage else "no triage"
     root = build_trace(result, prices)
     return Observation(
         categories=[r.category for r in triage.requests] if triage else [],
-        triage_error=result.triage.error if result.triage else "no triage",
+        triage_error=triage_error,
         tool_calls=[seen(r) for r in records],
         approvals=[
             ApprovalSeen(agent=a.agent, tool=a.tool, arguments=a.arguments, rule=a.rule)
@@ -208,6 +255,7 @@ def observe(
         input_tokens=root.input_tokens,
         output_tokens=root.output_tokens,
         cost_micro_usd=root.cost_micro_usd,
+        routed=routed,
     )
 
 

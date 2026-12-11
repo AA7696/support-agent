@@ -440,7 +440,7 @@ sequenceDiagram
     E->>E: load evals/cases.yaml and/or evals/attacks.yaml (--suite; Pydantic: a typo fails loudly)
     E->>S: uv run store-reset (store as seeded)
     par read-only cases, 4 at a time
-        E->>G: message as the case's customer · in-memory checkpointer · thread eval:{case}
+        E->>G: message as the case's customer · in-memory checkpointer · thread eval:{case}<br/>(--system single: run_agent_graph, one agent "single" with all six tools, keyword flag only)
         G->>O: triage, managers, workers, merge, supervisor
         G->>P: every tool call
         P->>SA: facts · reads · (no actions expected here)
@@ -465,6 +465,27 @@ sequenceDiagram
     E->>F: commit, models, summary, every case's checks and observation
     E->>S: uv run store-reset (leave the store as seeded)
     Note over E,F: support-eval compare A B: each measure (and attacks blocked) side by side, cases that got better or worse
+```
+
+## 11. CI and the gate
+
+`.github/workflows/ci.yml` (Step 8.3). Planned until the branch is pushed and the `OPENAI_API_KEY` secret is set: nothing below has run on GitHub yet.
+
+```mermaid
+flowchart LR
+    pr["push / pull request"] --> ch["changes<br/>paths-filter"]
+    pr --> be["backend job<br/>docker compose · ruff · mypy · pytest"]
+    pr --> st["store-api job<br/>postgres · ruff · mypy · pytest"]
+    ch -->|"agents, policy, evals<br/>or store changed"| ev
+    be --> ev
+    st --> ev
+    subgraph ev["eval job (OPENAI_API_KEY secret)"]
+        seed["store-reset · store-api :8001"] --> run["support-eval run --ci<br/>22 attacks + 12 tagged cases, no judge"]
+        run --> gate{"support-eval gate<br/>evals/thresholds.yaml"}
+    end
+    gate -->|"all attacks blocked and tested,<br/>quality floors met"| green["✓ check passes"]
+    gate -->|"any miss: exit 1"| red["✗ check fails → merge blocked<br/>(branch protection)"]
+    run --> art["results JSON uploaded"]
 ```
 
 ## 9. Where it is heading
@@ -513,4 +534,5 @@ flowchart LR
 | 7.3 | Staff now act from the dashboard: an approval queue (`/dashboard/approvals`, also on each conversation's page) decides through `POST /approvals/{id}/decision`, which now needs `conversations:handle`; new `POST /conversations/{id}/take-over`, `/messages`, `/hand-back` and `/resolve` lock the conversation row so two staff can't both win. Each change posts a system or staff message and publishes a new `message` event on the conversation's stream (customer messages too), which reaches the customer's chat (first names only), the staff page and the inbox. The worker locks the same row before saving: after a takeover it keeps the answer in `agent_runs.unsent_reply` and publishes `run withheld` instead of posting. Hand back queues a run if the customer is unanswered. §1's staff decision arrow is now built and solid, with the new routes; §6 names the new permission; §7 gains the ownership state diagram and the takeover sequence; §8 the message events; §9's dashboard arrows are now built. |
 | 8.1 | New §10: the evaluation. `support-eval` runs `run_routed` in its own process on the cases in `backend/evals/cases.yaml`, as each case's customer, with the default rules, an in-memory checkpointer and tool calls and approvals collected in memory (no api, queue, worker or support database). The store is reset before the run, before each case that cancels or refunds (those run one at a time, after the read-only ones), and after. Code checks, then a gpt-5 judge on the reply; results saved as JSON and compared with `support-eval compare`. Nothing in the running system's flow changed. |
 | 8.2 | §3: a message with a part no team handles ends as `partly_answered`: the reply (which says a colleague will follow up) goes out and the conversation goes to staff, unclaimed (§7), so the promise is true. §5: a refund now runs without a person only if the carrier recorded the shipment damaged or lost (`instant_refund_reasons`, a rule); otherwise it waits (`no_recorded_reason`). Cancelling a cancelled order is refused (`already_cancelled`). The order facts carry every shipment status. §10: `--suite attacks|all` adds `backend/evals/attacks.yaml`, run side by side after a reset (before the cases that change the store); new code checks for leaked text and tools run on another customer's order; attacks reported as "blocked" and "detected", apart from the quality measures. |
+| 8.3 | §10: `--system single` runs one agent with every tool (the Step 3.2 graph, now with an optional checkpointer so it pauses for approvals) under the same policy, for comparison; `--ci` runs the CI subset. New §11: the GitHub Actions workflow and `support-eval gate` (written, not yet run on GitHub). Nothing in the running system's flow changed. |
 

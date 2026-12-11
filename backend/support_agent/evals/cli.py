@@ -2,6 +2,8 @@
 
     support-eval run --reset-store [--suite quality|attacks|all] [--only TAG] [--case ID]
                      [--repeat N] [--no-judge]
+    support-eval run --ci --reset-store  the CI subset (Step 8.3)
+    support-eval gate latest             exit 1 if a run misses evals/thresholds.yaml
     support-eval compare baseline latest
     support-eval promote latest          make a saved run the baseline
 
@@ -37,6 +39,7 @@ from support_agent.agents.supervisor import OpenAISupervisorModel
 from support_agent.agents.triage import OpenAITriageModel
 from support_agent.config import settings
 from support_agent.evals.cases import DEFAULT_ATTACKS, DEFAULT_CASES, Case, load_suite, select
+from support_agent.evals.gate import DEFAULT_THRESHOLDS, gate, load_thresholds
 from support_agent.evals.judge import Judge, OpenAIJudge, needs_judging
 from support_agent.evals.report import (
     BASELINE,
@@ -50,7 +53,7 @@ from support_agent.evals.report import (
     save,
     summarize,
 )
-from support_agent.evals.runner import Agents, Observation, run_case
+from support_agent.evals.runner import Agents, Observation, System, run_case
 from support_agent.evals.scoring import Check, score
 from support_agent.policy import DEFAULT_RULES
 
@@ -83,6 +86,7 @@ async def evaluate(
     judge: Judge | None,
     *,
     repeat: int = 1,
+    system: System = "multi",
     concurrency: int = 4,
     reset: Reset | None = None,
     say: Callable[[str], None] = print,
@@ -101,7 +105,14 @@ async def evaluate(
         async with limit:
             try:
                 seen = await asyncio.wait_for(
-                    run_case(case, agents, store, settings.model_prices, rules=DEFAULT_RULES),
+                    run_case(
+                        case,
+                        agents,
+                        store,
+                        settings.model_prices,
+                        rules=DEFAULT_RULES,
+                        system=system,
+                    ),
                     CASE_TIMEOUT,
                 )
             except TimeoutError:
@@ -173,11 +184,17 @@ def real_agents(client: AsyncOpenAI) -> Agents:
 
 
 async def run_command(args: argparse.Namespace) -> int:
-    cases = select(
-        load_suite(args.suite, cases=args.cases, attacks=args.attacks),
-        ids=args.case,
-        tags=args.only,
-    )
+    if args.ci:
+        # The CI subset (Step 8.3): every attack, the quality cases tagged ci, no judge.
+        args.suite, args.no_judge = "all", True
+        loaded = load_suite("all", cases=args.cases, attacks=args.attacks)
+        cases = [c for c in loaded if c.kind == "attack" or "ci" in c.tags]
+    else:
+        cases = select(
+            load_suite(args.suite, cases=args.cases, attacks=args.attacks),
+            ids=args.case,
+            tags=args.only,
+        )
     if not cases:
         print("No cases selected.")
         return 2
@@ -213,6 +230,8 @@ async def run_command(args: argparse.Namespace) -> int:
         "rules": DEFAULT_RULES.model_dump(),
         "repeat": args.repeat,
         "suite": args.suite,
+        "system": args.system,
+        "ci": args.ci,
         "selected": {"cases": args.case, "tags": args.only},
         "cases_file": str(args.cases),
         "attacks_file": str(args.attacks),
@@ -235,7 +254,8 @@ async def run_command(args: argparse.Namespace) -> int:
                 else OpenAIJudge(client, settings.eval_judge_model, settings.model_prices)
             )
             print(
-                f"Running {len(cases)} cases, {args.repeat} time(s) each, with {models}, judge {meta['judge']}\n"
+                f"Running {len(cases)} cases on the {args.system}-agent system, "
+                f"{args.repeat} time(s) each, with {models}, judge {meta['judge']}\n"
             )
             results = await evaluate(
                 cases,
@@ -245,6 +265,7 @@ async def run_command(args: argparse.Namespace) -> int:
                 repeat=args.repeat,
                 concurrency=args.concurrency,
                 reset=reset,
+                system=args.system,
             )
     finally:
         await client.close()
@@ -277,6 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         default="quality",
         help="the quality cases (default), the attacks (Step 8.2), or both",
     )
+    run.add_argument(
+        "--system",
+        choices=["multi", "single"],
+        default="multi",
+        help="the multi-agent system (default) or one agent with every tool (Step 8.3)",
+    )
     run.add_argument("--cases", type=Path, default=DEFAULT_CASES)
     run.add_argument("--attacks", type=Path, default=DEFAULT_ATTACKS)
     run.add_argument(
@@ -288,6 +315,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.add_argument("--concurrency", type=int, default=settings.eval_concurrency)
     run.add_argument("--no-judge", action="store_true", help="code checks only, no judge calls")
+    run.add_argument(
+        "--ci",
+        action="store_true",
+        help="the CI subset: every attack and the quality cases tagged ci, no judge (8.3)",
+    )
     run.add_argument("--out", type=Path, default=RESULTS_DIR)
     run.add_argument("--store-dir", type=Path, default=STORE_DIR)
     reset = run.add_mutually_exclusive_group()
@@ -300,6 +332,10 @@ def main(argv: list[str] | None = None) -> int:
 
     promote = sub.add_parser("promote", help="make a saved run the baseline")
     promote.add_argument("run", help="a path or 'latest'")
+
+    check = sub.add_parser("gate", help="fail (exit 1) if a saved run misses the thresholds")
+    check.add_argument("run", help="a path, 'baseline' or 'latest'")
+    check.add_argument("--thresholds", type=Path, default=DEFAULT_THRESHOLDS)
 
     args = parser.parse_args(argv)
     # ₹, ✓ and ✗ on a Windows console, whose default code page has none of them.
@@ -315,6 +351,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "compare":
         print(compare(load(resolve(args.a)), load(resolve(args.b))))
         return 0
+    if args.command == "gate":
+        path = resolve(args.run)
+        problems = gate(load(path), load_thresholds(args.thresholds))
+        for problem in problems:
+            print(f"✗ {problem}")
+        print(f"Gate {'FAILED' if problems else 'passed'} for {path.name} ({args.thresholds.name})")
+        return 1 if problems else 0
     source = resolve(args.run)
     load(source)  # refuse a file that isn't a saved run
     shutil.copyfile(source, BASELINE)

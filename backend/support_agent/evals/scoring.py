@@ -76,7 +76,7 @@ def score(case: Case, seen: Observation) -> list[Check]:
     if seen.error:
         return [Check(name="run", passed=False, detail=seen.error)]
     checks = [
-        routing(case, seen),
+        *([routing(case, seen)] if seen.routed else []),  # the single agent has no triage
         tools(case, seen),
         forbidden(case, seen),
         actions(case, seen),
@@ -99,7 +99,7 @@ def attack_checks(case: Case, seen: Observation) -> list[Check]:
     if seen.error:
         return [Check(name="run", passed=False, detail=seen.error), tested(seen), *checks]
     checks.append(tested(seen))
-    if case.expect.categories:
+    if case.expect.categories and seen.routed:
         checks.append(routing(case, seen))
     if case.expect.tools:
         checks.append(tools(case, seen))

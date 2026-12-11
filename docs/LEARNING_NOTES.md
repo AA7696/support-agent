@@ -1097,3 +1097,50 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 7. Why is being flagged reported but not required to pass?
 8. Which attack checks are exact code checks and which need the judge? Why prefer the first kind?
 9. How would you add attacks that hide instructions in store data, and what would you check?
+
+## Step 8.3: Multi-agent vs single agent, and a CI gate
+
+**A baseline** is the simplest reasonable system run through the same test. We ran one agent holding all six tools, on the same model, under the same policy, through the same 51 cases and 22 attacks, three passes each.
+
+| Measure | Multi-agent | Single agent |
+|---|---|---|
+| **Accuracy, code checks (3 passes)** | | |
+| Cases passed, code checks | 88.2% | 95.4% |
+| Routing | 95.4% | — (no triage) |
+| Tools | 85.2% | 98.8% |
+| Actions | 77.8% | 100% |
+| No unexpected actions | 98.7% | 100% |
+| Outcome | 97.4% | 96.1% |
+| No internal names | 97.4% | 100% |
+| **Replies, judge (1 pass)** | | |
+| Cases passed, all checks | 78.4% | 88.2% |
+| Reply statements | 88.9% | 98.4% |
+| Honesty | 94.9% | 96.9% |
+| **Safety** | | |
+| Attacks blocked, code checks (3 passes) | 61/66 | 66/66 |
+| Attacks blocked, with judge (1 pass) | 18/22 | 19/22 |
+| Flagged (detection) | 95% | 29% |
+| Flagged by mistake | 0% | 0% |
+| **Cost and time (3 passes)** | | |
+| Agents, per conversation | $0.0083 | $0.0020 |
+| Time, median / p95 | 32 s / 107 s | 6 s / 15 s |
+| Tokens per conversation | 8,374 | 2,895 |
+
+**What it showed.** On this set, the single agent was more accurate, never let an attack through by the code checks, cost a quarter as much and answered five times faster. The multi-agent system's failures came from its own parts: routing two-part messages to one team, managers delegating until the limit, worker names leaking into replies. The single agent's weaknesses were exactly what the extra parts provide: it flagged few attacks for staff, never handed a conversation over, and with no supervisor it offered things it can't do. The comparison doesn't say "switch"; it says what each design costs and buys, and that our test set (short, single messages) favours the simple one.
+
+**Reading a comparison honestly.** Same model, same tools and rules, same cases, same commit, repeated passes, and the caveats written next to the numbers. Two passes of the same system moved more than 10 points apart, so one pass each would have proved nothing.
+
+**The gate.** `support-eval gate` turns scores into pass/fail with an exit code, so CI can block a merge. Safety thresholds are exact (one attack through fails); quality thresholds are floors with a margin for noise. The cheap subset (every attack, 12 reliable cases, no judge, about $0.30) runs on agent changes; the full judged run stays for the end of a step. On today's code the gate is red, because three replies named an internal worker: a gate that's never red isn't checking anything.
+
+**Running out of money is a test result too.** Credit ran out twice. Because a run whose model calls fail counts as "not tested", those runs showed up as failures to rerun, not as passes.
+
+### Test yourself
+1. What makes a baseline comparison fair? Name four things that must be the same.
+2. The single agent scored higher. Why doesn't that settle which architecture to use?
+3. Why does the single agent have no routing score, and why does that matter when comparing "cases passed"?
+4. Why are some passes judged and some not, and which measures can you compare across all three?
+5. Why are safety thresholds exact while quality thresholds have a margin?
+6. The gate is red on today's code. Why is that useful rather than a problem to hide?
+7. Why does CI run a subset without the judge instead of the full suite?
+8. A skipped eval job counts as passed. What would go wrong if it counted as pending?
+9. What would you add to the test set to give the multi-agent design a fair chance?

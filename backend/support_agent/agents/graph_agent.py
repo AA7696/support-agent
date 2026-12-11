@@ -20,11 +20,14 @@ import operator
 from datetime import date
 from typing import Annotated, Any, TypedDict
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from support_agent.agents.hand_loop import (
     HANDOVER_REPLY,
+    HOLDING_REPLY,
     INSTRUCTIONS,
     SINGLE_AGENT,
     AgentResult,
@@ -61,10 +64,12 @@ def build_graph(
     today: date,
     instructions: str = INSTRUCTIONS,
     agent: str = SINGLE_AGENT,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> CompiledStateGraph[Any]:
     """The compiled agent graph. Run it with run_agent_graph(), or ainvoke() it directly.
     `instructions` is a template with a {today} slot; each department has its own (4.1).
-    Every tool call is checked by `policy` as `agent` (6.1)."""
+    Every tool call is checked by `policy` as `agent` (6.1). A checkpointer lets an action
+    that needs a person pause the run (8.3: the single agent in the evaluation)."""
     tool_schemas = [t.schema for t in tools.values()]
     instructions = instructions.format(today=today.isoformat())
 
@@ -136,7 +141,7 @@ def build_graph(
     # The list names every possible target, so the diagram can draw the edges.
     builder.add_conditional_edges("agent", stop_or("tools"), ["tools", END])
     builder.add_conditional_edges("tools", stop_or("agent"), ["agent", END])
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 async def run_agent_graph(
@@ -149,9 +154,17 @@ async def run_agent_graph(
     today: date | None = None,
     instructions: str = INSTRUCTIONS,
     agent: str = SINGLE_AGENT,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    thread_id: str | None = None,
 ) -> AgentResult:
     """Answer one customer message through the graph. Same signature and result as
-    hand_loop.run_agent(), so callers can't tell the two engines apart."""
+    hand_loop.run_agent(), so callers can't tell the two engines apart.
+
+    With a checkpointer and a thread id (Step 8.3), an action the policy holds for a
+    person pauses the run: the result is "waiting_approval" with the holding reply, as
+    for run_routed(). Without them, the model is told a colleague will review it."""
+    if (checkpointer is None) != (thread_id is None):
+        raise ValueError("give both a checkpointer and a thread id, or neither")
     graph = build_graph(
         model,
         tools=tools,
@@ -160,7 +173,11 @@ async def run_agent_graph(
         today=today or date.today(),
         instructions=instructions,
         agent=agent,
+        checkpointer=checkpointer,
     )
+    config: RunnableConfig = {"recursion_limit": 2 * max_steps + 2}
+    if thread_id is not None:
+        config["configurable"] = {"thread_id": thread_id}
     initial: AgentState = {
         "messages": [{"role": "user", "content": question}],
         "steps": [],
@@ -172,7 +189,14 @@ async def run_agent_graph(
     # Our step limit ends the run after max_steps agent + tools pairs. LangGraph's own
     # recursion limit (about 10,000 steps by default) is only a backstop if that logic
     # ever breaks; hitting it raises GraphRecursionError.
-    final = await graph.ainvoke(initial, {"recursion_limit": 2 * max_steps + 2})
+    final = await graph.ainvoke(initial, config)
+    if checkpointer is not None:
+        paused = (await graph.aget_state(config)).interrupts
+        if paused:
+            waiting = [str(i.value["approval_id"]) for i in paused]
+            return AgentResult(
+                HOLDING_REPLY, "waiting_approval", final["steps"], waiting_for=waiting
+            )
     return AgentResult(final["answer"], final["stop_reason"], final["steps"])
 
 

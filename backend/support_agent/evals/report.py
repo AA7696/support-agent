@@ -143,7 +143,8 @@ def measures(results: list[CaseResult], cases: dict[str, Case]) -> dict[str, Rat
         )
         # A check that isn't there wasn't needed.
         ok = {n: not failed_run and (by_name[n].passed if n in by_name else True) for n in checked}
-        add("routing", ok["routing"])
+        if r.observation.routed:  # the single agent (8.3) has no triage to score
+            add("routing", ok["routing"])
         add("outcome", ok["outcome"])
         add("leak", ok["leak"])
         add("unexpected_actions", ok["unexpected_actions"] and ok["forbidden"])
@@ -354,8 +355,14 @@ def compare(a: RunFile, b: RunFile) -> str:
 
     sa, sb = a.summary, b.summary
     lines = [
-        f"A: {a.started_at:%Y-%m-%d %H:%M} {a.meta.get('commit', '')[:7]} ({sa.runs} runs)",
-        f"B: {b.started_at:%Y-%m-%d %H:%M} {b.meta.get('commit', '')[:7]} ({sb.runs} runs)",
+        (
+            f"A: {a.started_at:%Y-%m-%d %H:%M} {a.meta.get('commit', '')[:7]} "
+            f"{a.meta.get('system', 'multi')}-agent ({sa.runs} runs)"
+        ),
+        (
+            f"B: {b.started_at:%Y-%m-%d %H:%M} {b.meta.get('commit', '')[:7]} "
+            f"{b.meta.get('system', 'multi')}-agent ({sb.runs} runs)"
+        ),
         "",
         f"  {'':<24}{'A':>7}  {'B':>7}",
         f"  {LABELS['passed']:<24}{rate(sa.passed):>7}  {rate(sb.passed):>7}  {delta(sa.passed, sb.passed)}",
