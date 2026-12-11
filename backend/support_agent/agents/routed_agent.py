@@ -56,6 +56,7 @@ from support_agent.agents.hand_loop import (
     Step,
     StopReason,
 )
+from support_agent.agents.internal_names import plain
 from support_agent.agents.manager import ManagerModel, ManagerTurn
 from support_agent.agents.supervisor import (
     SUPERVISOR_INSTRUCTIONS,
@@ -86,7 +87,9 @@ Combine them into one brief, friendly reply, in the order the customer asked.
 - Keep every fact, amount, date and next step exactly as the teams wrote them. Add no
   new facts and drop nothing the customer needs.
 - One greeting at most and one sign-off. Don't repeat yourself.
-- If some parts have no team, say a colleague will follow up on them."""
+- If some parts have no team, say a colleague will follow up on them.
+- Never name the teams' workers or tools (such as refund_desk or issue_refund): say "I"
+  or "our refunds team"."""
 
 
 def merge_messages(
@@ -468,6 +471,8 @@ def resume_values(
 def finish(final: dict[str, Any], *, resumed: bool, seconds: float) -> AgentResult:
     """The result from the graph's final state, with the triage form and the plan."""
     result: AgentResult = final["result"]
+    # The last step before a reply leaves the agents: no internal name reaches a customer.
+    result.answer = plain(result.answer)
     result.triage, result.plan = final["triage"], final["plan"]
     result.seconds, result.resumed = seconds, resumed
     return result

@@ -8,8 +8,8 @@
 # 2026-12-10; 11/12 in the CI run of 2026-12-11), with room for one or two flaky cases, so
 # a failure means something got worse.
 #
-# Known red (2026-12-11, D-046): replies to 3 attacks named the worker "refund_desk", so
-# the gate fails until managers stop naming workers. Kept strict on purpose.
+# Was red on 2026-12-11 (D-046: replies named the worker "refund_desk"); green since the
+# fix (D-047), CI run 20261211-162019: 12/12 cases, 22/22 attacks.
 #
 # Raise a floor when the system gets better; never lower one to make a change pass
 # without writing down why (a new D-0xx).

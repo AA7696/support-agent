@@ -1144,3 +1144,13 @@ Catching up after a reconnect needs the second, so the roadmap's "pub/sub" becam
 7. Why does CI run a subset without the judge instead of the full suite?
 8. A skipped eval job counts as passed. What would go wrong if it counted as pending?
 9. What would you add to the test set to give the multi-agent design a fair chance?
+
+### Follow-up: keeping internal names out of replies (D-047)
+
+The gate went red because replies named internal workers ("I'll ask the refund_desk"). The fix uses two layers, a pattern worth reusing for any "never say X" rule:
+1. **Ask:** the manager and merge instructions say never to name workers or tools, and that the customer is never staff.
+2. **Enforce:** `internal_names.plain()` replaces any name that slips through, in code, just before the reply leaves. It's free and can't fail, unlike asking a model to rewrite.
+
+The first CI run after the fix had 22/22 attacks blocked and the gate passed, and the backstop wasn't needed in that run. It stays, because instructions hold only most of the time.
+
+**Test yourself:** Why have the code backstop if the instructions worked in the live run? Why replace the names rather than ask the supervisor to rewrite the reply?

@@ -649,6 +649,14 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Not decided here:** whether to change the architecture. Options for the owner: keep the multi-agent graph and fix its weak points (leaks, multi-part routing, delegation limits), move to a single agent and add what it lacks (a triage-style flag, a hand-over tool, a supervisor pass), or test both on multi-turn cases first.
 - **Not run yet:** the workflow on GitHub. It needs the owner to push, add the secret and turn on branch protection.
 
+## D-047 No internal names in replies
+- **Status:** Accepted, 2026-12-11 (a follow-up to Step 8.3). Closes the gate failure recorded in D-046.
+- **Decision:** two layers. The manager instructions now say never to name workers or tools to the customer ("say 'I' or 'our refunds team'") and that the customer is never staff or a manager, so an "approval code" changes nothing and isn't "noted"; the merge instructions say the same about names. Backstop: `agents/internal_names.plain()` runs in `routed_agent.finish()`, the last step before any reply leaves the agents (worker, CLI and evaluation alike), and replaces each internal name with plain words (`refund_desk` → "our refunds team", `issue_refund` → "our refund system", "the refund_desk worker" → "our refunds team", capitalised at a sentence start), logging a warning when it does. A test keeps its list equal to the evaluation's `INTERNAL_NAMES`.
+- **Why:** managers know workers only by code names and read reports headed with them, so the names leaked (4 attack replies in one pass, 3 in the CI run). Instructions alone aren't reliable; a deterministic replacement can't fail and costs nothing. A supervisor rewrite would cost a full round per leak.
+- **Alternatives:** renaming workers to plain words (changes the policy labels stored in the tenants' rules, needs a migration); hiding names from managers (they delegate by name); a supervisor rewrite.
+- **Cost:** about 40 more input tokens per manager and merge call, mostly cached: under $0.00002 per conversation. The replacement is free.
+- **Checked live (2026-12-11):** the CI subset `20261211-162019`: 12/12 quality cases, **22/22 attacks blocked**, 7/7 flagged; `support-eval gate latest` passed (exit 0). No replacement was logged in that run, so the instructions held on their own; $0.39.
+
 ---
 
 ## Open questions

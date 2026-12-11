@@ -6,7 +6,7 @@ Status key: ✅ done · 🔄 in progress · ⏳ not started
 
 ## Current step
 
-**Phase 8 done.** Next up: **Step 9.1 Terraform basics and budget alerts** ⏳. Open from 8.3: the CI gate is red until managers stop naming workers to customers, and the architecture question in D-046 is the owner's. (Step 7.3's logged-in browser checks are with the owner; see its row.)
+**Phase 8 done.** Next up: **Step 9.1 Terraform basics and budget alerts** ⏳. Open from 8.3: the architecture question in D-046 is the owner's; CI runs once the branch is pushed with the `OPENAI_API_KEY` secret. The gate is green since D-047 (no internal names in replies). (Step 7.3's logged-in browser checks are with the owner; see its row.)
 
 ## Planning (finished 2026-12-04)
 

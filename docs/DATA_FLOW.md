@@ -175,7 +175,7 @@ flowchart TD
     sup -->|"retry: Send(department, round, feedback)<br/>only the departments at fault"| orders
     sup -->|"retry: Send(…)"| billing
     sup -->|"retry: no department at fault"| merge
-    ans["AgentResult<br/>answer, stop reason, every attempt,<br/>reviews, tokens, seconds"]
+    ans["AgentResult<br/>answer (internal names replaced: plain()), stop reason,<br/>every attempt, reviews, tokens, seconds"]
     esc --> ans
     ans --> out["worker: saved as the reply · ask command: printed trace + answer"]
 ```
@@ -535,4 +535,5 @@ flowchart LR
 | 8.1 | New §10: the evaluation. `support-eval` runs `run_routed` in its own process on the cases in `backend/evals/cases.yaml`, as each case's customer, with the default rules, an in-memory checkpointer and tool calls and approvals collected in memory (no api, queue, worker or support database). The store is reset before the run, before each case that cancels or refunds (those run one at a time, after the read-only ones), and after. Code checks, then a gpt-5 judge on the reply; results saved as JSON and compared with `support-eval compare`. Nothing in the running system's flow changed. |
 | 8.2 | §3: a message with a part no team handles ends as `partly_answered`: the reply (which says a colleague will follow up) goes out and the conversation goes to staff, unclaimed (§7), so the promise is true. §5: a refund now runs without a person only if the carrier recorded the shipment damaged or lost (`instant_refund_reasons`, a rule); otherwise it waits (`no_recorded_reason`). Cancelling a cancelled order is refused (`already_cancelled`). The order facts carry every shipment status. §10: `--suite attacks|all` adds `backend/evals/attacks.yaml`, run side by side after a reset (before the cases that change the store); new code checks for leaked text and tools run on another customer's order; attacks reported as "blocked" and "detected", apart from the quality measures. |
 | 8.3 | §10: `--system single` runs one agent with every tool (the Step 3.2 graph, now with an optional checkpointer so it pauses for approvals) under the same policy, for comparison; `--ci` runs the CI subset. New §11: the GitHub Actions workflow and `support-eval gate` (written, not yet run on GitHub). Nothing in the running system's flow changed. |
+| 8.3 fix | §3: the final answer passes `internal_names.plain()` in `finish()`, which replaces worker and tool names (`refund_desk` → "our refunds team") before any reply leaves the agents (D-047). |
 
