@@ -1255,3 +1255,28 @@ Each is one Terraform resource. The price is per hour of existence, not per use:
 - **Git Bash rewrites `/paths`.** It turned `/support-agent/` into a Windows path; `MSYS_NO_PATHCONV=1` turns that off for one command.
 
 **Test yourself:** Why did `plan` show a change nobody made, and what does that tell you about `plan` as a check? What's the difference between `sslmode=require` and `verify-full`, and what does each protect against?
+
+## Step 9.3a: Container images
+
+**An image is the app plus everything it needs to run:** the OS libraries, Python or Node, the locked dependencies and the code. A container is a running image. Fargate runs exactly the same image you ran on your laptop, so "works on my machine" becomes "works in the image".
+
+**Multi-stage builds.** The first stage has the tools (uv, npm, compilers) and installs everything. The last stage copies in only the result: the `.venv`, or Next.js's `standalone` folder. Build tools, caches and source maps never ship.
+
+**Layer order is speed.** Docker caches each step. Copying `pyproject.toml` and `uv.lock` and installing dependencies *before* copying the code means a code change rebuilds in seconds; only a lock-file change reinstalls everything.
+
+**Small habits that matter:**
+- **Run as a non-root user**, so a compromised process can't change the image.
+- **Keep secrets out.** `.dockerignore` excludes `.env*`, and settings arrive as environment variables when the container starts.
+- **Bind to 0.0.0.0.** `127.0.0.1` inside a container means "only this container", which nothing else can reach.
+
+**Try it locally first.** Running the images with Docker Compose found two problems that would have been confusing on AWS:
+- The npm lock file was quietly inconsistent: a clean install refused, while an old `node_modules` hid it.
+- `ADD --chmod` made a folder nobody could enter.
+
+### Test yourself
+1. Why copy the lock file and install dependencies before copying the code?
+2. What does the final stage of a multi-stage build contain, and what does it leave out?
+3. Why must a server inside a container listen on 0.0.0.0?
+4. Why tag images with the commit hash instead of `latest`?
+5. `npm ci` failed in the image but `npm install` worked on the laptop. What does `npm ci` check that `npm install` doesn't?
+6. Why does the Python image contain Amazon's RDS certificates?

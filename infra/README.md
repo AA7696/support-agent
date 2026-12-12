@@ -64,6 +64,29 @@ During an apply, a `foundation/terraform.tfstate.tflock` object appears next to 
 in the bucket and disappears afterwards. A second `plan` started at the same time waits
 with "Error acquiring the state lock".
 
+## Container images (Step 9.3a)
+
+Each app folder has a Dockerfile (D-050): `backend` (the api and the worker), `store_api`
+and `web`.
+
+**Try them locally** against the Docker Compose services. The dev servers can keep
+running, because the containers use other ports:
+
+```
+docker compose -f docker-compose.yml -f docker-compose.apps.yml up -d --build --wait
+# store page: http://127.0.0.1:13000/store · api: http://127.0.0.1:18002/health/ready
+docker compose -f docker-compose.yml -f docker-compose.apps.yml rm -sf store-api api worker web
+```
+
+**Push them to ECR,** tagged with the current commit. Commit first; the script refuses
+otherwise:
+
+```
+export AWS_PROFILE=support-agent
+infra/push-images.sh
+aws ecr describe-images --repository-name support-agent/backend --query "imageDetails[].[imageTags[0],imageSizeInBytes]"
+```
+
 ## The app stack (Step 9.2 on): created and destroyed on demand
 
 It holds the network, Postgres (RDS), Valkey (ElastiCache), the SQS queues and the secrets

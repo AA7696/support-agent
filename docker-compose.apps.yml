@@ -1,0 +1,73 @@
+# The four apps as containers, on top of the local services (Step 9.3a): the same images
+# that run on Fargate, tried here first.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.apps.yml up -d --build --wait
+#
+# Settings come from the files you already have (.env and web/.env.local); only the
+# addresses change, because inside Docker the services are reached by name, not 127.0.0.1.
+# Host ports are 1xxxx so they don't clash with the dev servers (8001, 8002, 3000).
+
+x-backend: &backend
+  build: ./backend
+  image: support-agent/backend:local
+  env_file:
+    - path: .env
+      required: false
+  environment: &backend-env
+    DATABASE_URL: postgresql+psycopg://support:support@postgres:5432/support_agent
+    REDIS_URL: redis://redis:6379/0
+    SQS_ENDPOINT_URL: http://sqs:9324
+    SQS_QUEUE_URL: http://sqs:9324/000000000000/agent-runs
+    SQS_DLQ_URL: http://sqs:9324/000000000000/agent-runs-dlq
+    STORE_API_URL: http://store-api:8001
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    sqs: { condition: service_healthy }
+
+services:
+  store-api:
+    build: ./store_api
+    image: support-agent/store-api:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      STORE_DATABASE_URL: postgresql+psycopg://support:support@postgres:5432/store
+    ports: ["127.0.0.1:18001:8001"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/docs')"]
+      interval: 5s
+      retries: 10
+
+  api:
+    <<: *backend
+    ports: ["127.0.0.1:18002:8002"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health/ready')"]
+      interval: 5s
+      retries: 10
+
+  worker:
+    <<: *backend
+    command: ["support-worker"]
+
+  web:
+    build: ./web
+    image: support-agent/web:local
+    env_file:
+      - path: web/.env.local
+        required: false
+    environment:
+      STORE_API_URL: http://store-api:8001
+      SUPPORT_API_URL: http://api:8002
+    ports: ["127.0.0.1:13000:3000"]
+    depends_on:
+      store-api: { condition: service_healthy }
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/store').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      retries: 10

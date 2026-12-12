@@ -785,6 +785,38 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - `terraform destroy`: 39 destroyed.
   - **Git Bash** rewrites `/support-agent/` into a Windows path, so SSM commands need `MSYS_NO_PATHCONV=1` (README).
 
+## D-050 Container images
+- **Status:** Accepted, 2026-12-13 (Step 9.3a). Built and run locally; pushing to ECR is the owner's.
+- **Decision:**
+  - **Three images, one Dockerfile per app folder:**
+    - `backend` (api and worker, D-015): the default command is `support-api`. The worker runs `support-worker`; one-off tasks run `alembic upgrade head` or `support-create-user`.
+    - `store-api`: `uvicorn` on 0.0.0.0, because its script binds 127.0.0.1. `store-reset` runs as a one-off.
+    - `web`: Next.js `output: "standalone"`, started with `node server.js`.
+  - **Python images:**
+    - a multi-stage build: `uv sync --frozen --no-dev` into `/app/.venv` (uv 0.10.0, pinned), dependencies in their own layer
+    - a slim `python:3.13-slim` runtime holding only the venv and the code
+  - **Web image:** `node:22-slim` (Debian, not Alpine, so the native Tailwind binaries match the lock file). `.env*` is excluded, so no secret is built in.
+  - **Every image runs as a non-root user** (uid 10001).
+  - **Amazon's RDS certificate bundle** is at `/etc/ssl/rds-global-bundle.pem` in both Python images, so database URLs can use `sslmode=verify-full`.
+  - **Architecture and tags:** `linux/amd64`. The tag is the commit's short hash. `infra/push-images.sh` refuses to run with uncommitted changes in the app folders, then builds and pushes all three.
+  - **Local trial:** `docker-compose.apps.yml` runs the same images against the local services by service name, on ports 18001, 18002 and 13000. Settings come from `.env` and `web/.env.local`, with only the addresses overridden.
+- **Why:**
+  - One image per app folder matches the monorepo (D-015).
+  - Multi-stage builds keep compilers and caches out of what runs.
+  - Locked installs mean the image has exactly the tested versions.
+  - Non-root limits what a compromised process can do.
+  - A commit-hash tag on immutable ECR makes "what's running" answerable.
+  - Trying the images locally first catches packaging mistakes for free. It caught two: an inconsistent npm lock file, and an unreadable certificate folder.
+- **Alternatives:**
+  - Alpine images (smaller; musl breaks native binaries)
+  - distroless images (smaller; no shell for ECS Exec)
+  - ARM images (20% cheaper on Fargate; slow emulated builds on this laptop; revisit in 9.4 on native CI runners)
+  - building in CI only (9.4 does that; the first push is by hand to learn the steps)
+  - `latest` tags (unrepeatable)
+- **Found while building:**
+  - `web/package-lock.json` didn't record `micromatch`'s own `picomatch` 2.x. npm 10.9.4 on Windows accepted it; npm 10.9.9 in the image refused. It was regenerated with the image's npm.
+  - `ADD --chmod=644` into a new folder gave the folder the same mode, without the execute bit, so nobody could enter it. The bundle now goes straight into `/etc/ssl`.
+
 ---
 
 ## Open questions
