@@ -1,7 +1,7 @@
 variable "region" {
   description = "AWS region. Keep it the same as bootstrap and app."
   type        = string
-  default     = "us-east-1"
+  default     = "ap-southeast-2"
 }
 
 variable "alert_email" {

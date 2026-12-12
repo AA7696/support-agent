@@ -15,7 +15,7 @@ terraform {
   # second run waits for it instead of corrupting the state (Terraform 1.10+, no DynamoDB).
   backend "s3" {
     key          = "foundation/terraform.tfstate"
-    region       = "us-east-1"
+    region       = "ap-southeast-2" # must match bootstrap's region
     encrypt      = true
     use_lockfile = true
   }

@@ -490,17 +490,17 @@ flowchart LR
 
 ## 12. The AWS foundation
 
-`infra/` (Step 9.1, D-048). Written and validated, **not applied yet**: these arrows become real when the owner runs `apply`. Nothing in the running system's flow changed; this is where the system will run from Step 9.2 on.
+`infra/` (Step 9.1, D-048). Applied on 2026-12-12 in account 581117995449, region `ap-southeast-2` (the account's organization refuses us-east-1). Nothing in the running system's flow changed; this is where the system will run from Step 9.2 on.
 
 ```mermaid
 flowchart LR
     owner["Owner's machine<br/>AWS profile (IAM admin, not root)"] -->|"terraform apply"| boot["infra/bootstrap<br/>local state (gitignored)"]
-    boot -.->|"creates (9.1, owner's apply)"| bucket[("S3 support-agent-tfstate-&lt;account&gt;<br/>versioned · encrypted · private · HTTPS only")]
+    boot -->|creates| bucket[("S3 support-agent-tfstate-581117995449 (Sydney)<br/>versioned · encrypted · private · HTTPS only")]
     owner -->|"terraform init -backend-config=bucket=…<br/>plan · apply"| found["infra/foundation"]
-    found -.->|"state + .tflock while running (9.1)"| bucket
-    found -.->|"creates (9.1)"| budget["AWS Budget $20/month<br/>50 · 80 · 100% actual, 100% forecast"]
-    found -.->|"creates (9.1)"| ecr["ECR repositories<br/>backend · store-api · web<br/>immutable tags, scan on push, keep 10"]
-    budget -.->|"alert emails (after confirming)"| mail["Owner's inbox"]
+    found -->|"state + .tflock while running"| bucket
+    found -->|creates| budget["AWS Budget $10/month<br/>50 · 80 · 100% actual, 100% forecast"]
+    found -->|creates| ecr["ECR repositories<br/>backend · store-api · web<br/>immutable tags, scan on push, keep 10"]
+    budget -->|"alert emails"| mail["Owner's inbox"]
     app["infra/app (9.2–9.3)<br/>network · RDS · Redis · SQS · Fargate · ALB"] -.->|"state (9.2)"| bucket
     ci["GitHub Actions (9.4, OIDC)"] -.->|"push images"| ecr
     app -.->|"Fargate pulls images (9.3)"| ecr
@@ -554,5 +554,5 @@ flowchart LR
 | 8.2 | §3: a message with a part no team handles ends as `partly_answered`: the reply (which says a colleague will follow up) goes out and the conversation goes to staff, unclaimed (§7), so the promise is true. §5: a refund now runs without a person only if the carrier recorded the shipment damaged or lost (`instant_refund_reasons`, a rule); otherwise it waits (`no_recorded_reason`). Cancelling a cancelled order is refused (`already_cancelled`). The order facts carry every shipment status. §10: `--suite attacks|all` adds `backend/evals/attacks.yaml`, run side by side after a reset (before the cases that change the store); new code checks for leaked text and tools run on another customer's order; attacks reported as "blocked" and "detected", apart from the quality measures. |
 | 8.3 | §10: `--system single` runs one agent with every tool (the Step 3.2 graph, now with an optional checkpointer so it pauses for approvals) under the same policy, for comparison; `--ci` runs the CI subset. New §11: the GitHub Actions workflow and `support-eval gate` (written, not yet run on GitHub). Nothing in the running system's flow changed. |
 | 8.3 fix | §3: the final answer passes `internal_names.plain()` in `finish()`, which replaces worker and tool names (`refund_desk` → "our refunds team") before any reply leaves the agents (D-047). |
-| 9.1 | New §12: the AWS foundation in `infra/`: `bootstrap` (the S3 state bucket, local state) and `foundation` (a $20 monthly budget with email alerts, three ECR repositories), state in S3 with a native lock file. Written and validated; drawn dashed until the owner applies it. Nothing in the running system's flow changed. |
+| 9.1 | New §12: the AWS foundation in `infra/`: `bootstrap` (the S3 state bucket, local state) and `foundation` (a $20 monthly budget with email alerts, three ECR repositories), state in S3 with a native lock file. Applied by the owner on 2026-12-12 in `ap-southeast-2` (the account's organization refuses us-east-1), with a $10 budget; the arrows are solid. Nothing in the running system's flow changed. |
 

@@ -9,7 +9,7 @@ permanent parts survive when the expensive app is destroyed (D-014, D-048):
 | `foundation/` | Monthly budget with email alerts; ECR image repositories | S3, `foundation/terraform.tfstate` | Permanent; costs pennies |
 | `app/` (Step 9.2 on) | Network, RDS, ElastiCache, SQS, Fargate, load balancer | S3, `app/terraform.tfstate` | Created and destroyed on demand |
 
-The region is `us-east-1` everywhere. Every resource is tagged `Project=support-agent`,
+The region is `ap-southeast-2` (Sydney) everywhere: the AWS account sits in an organization whose rules (an SCP) refuse other regions, us-east-1 and ap-south-1 included (D-048). Every resource is tagged `Project=support-agent`,
 `ManagedBy=terraform`, and `Stack=<stack>`.
 
 ## Before the first run: an IAM identity, not root

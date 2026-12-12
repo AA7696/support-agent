@@ -658,7 +658,7 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - **Checked live (2026-12-11):** the CI subset `20261211-162019`: 12/12 quality cases, **22/22 attacks blocked**, 7/7 flagged; `support-eval gate latest` passed (exit 0). No replacement was logged in that run, so the instructions held on their own; $0.39.
 
 ## D-048 Terraform layout, remote state and the first AWS resources
-- **Status:** Accepted, 2026-12-11 (Step 9.1). The code is written and validated; the owner's apply is still to come.
+- **Status:** Accepted, 2026-12-11 (Step 9.1). Applied by the owner on 2026-12-12.
 - **Decision:**
   - **Three stacks**, each with its own state:
     - `infra/bootstrap/` makes the state bucket and keeps its own state on the owner's machine.
@@ -671,8 +671,11 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - **Locking:** S3's own lock file (`use_lockfile = true`). The bucket name is given at `init` with `-backend-config`, because it holds the account id.
   - **Versions:** Terraform ≥ 1.10 and AWS provider `~> 6.0`. The lock file records v6.75.0, with hashes for Windows, Linux and Mac, and is committed.
   - **Tags:** every resource gets `Project`, `ManagedBy` and `Stack` as default tags.
-  - **Region:** `us-east-1`.
-  - **Budget:** monthly cost budget of $20 (`monthly_budget_usd`). Email alerts at 50, 80 and 100% of actual spend and 100% of forecast. The address sits in a gitignored `terraform.tfvars`.
+  - **Region:** `ap-southeast-2` (Sydney). Changed from `us-east-1` on 2026-12-12: the AWS account belongs to an AWS Organization (management account 530942014559) whose service control policy refused `s3:CreateBucket` in us-east-1 and ap-south-1, and allowed it in ap-southeast-2. The owner applied bootstrap there.
+    - **Costs of Sydney:** prices are somewhat higher than us-east-1. Each OpenAI call crosses the Pacific, which adds latency to each of the roughly 7 calls per message.
+    - **Risk:** the organization's admin controls the account. They can block more services (ECR, Budgets, RDS, Fargate are untested), change the allowed regions, or close the account.
+    - **The way out:** move to a personal standalone account, which only needs `region` changed back.
+  - **Budget:** monthly cost budget, `monthly_budget_usd` (default $20; the owner set **$10**). Email alerts at 50, 80 and 100% of actual spend and 100% of forecast. The address sits in a gitignored `terraform.tfvars`.
   - **ECR:** three repositories:
     - `support-agent/backend` (api and worker share one image, D-015)
     - `support-agent/store-api`
@@ -687,7 +690,7 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - Account-scoped bucket names are unique and predictable.
   - Budgets that only notify are free, so the alarm exists before anything bills by the hour.
   - Immutable tags mean a commit sha always names the image that was tested.
-  - us-east-1 is cheap and every service arrives there first. Each message makes about 7 calls to OpenAI's US servers, so being near them matters more than being near customers.
+  - us-east-1 was chosen first: it's cheap, every service arrives there first, and each message makes about 7 calls to OpenAI's US servers. The account's organization rules ruled it out (see Region).
 - **Alternatives:**
   - One stack with `-target` destroys (error-prone).
   - Workspaces (they share one backend and code, but the stacks differ).
@@ -697,6 +700,14 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - ap-south-1 (closer to Indian customers, slightly dearer).
   - A budget action that stops resources (it acts on IAM and SCP policies or instances, not on a whole Terraform stack; `destroy` is the brake).
 - **Cost:** about $0 a month until images are pushed (ECR $0.10 per GB-month). AWS Budgets: monitoring and notifications are free; only action-enabled budgets beyond two cost money (checked on the pricing page, 2026-12-11).
+- **Checked live (2026-12-12, account 581117995449, ap-southeast-2):**
+  - bootstrap: 7 resources applied.
+  - foundation: 7 applied; a second `terraform plan` said "No changes." and released the state lock.
+  - The bucket holds `foundation/terraform.tfstate`, with no leftover `.tflock`.
+  - The budget `support-agent-monthly` is $10 MONTHLY.
+  - The three ECR repositories exist, all IMMUTABLE.
+  - The organization's rule allowed Budgets (a global API) and ECR in Sydney.
+  - The CLI profile's default region had to be set to ap-southeast-2: with us-east-1 the ECR read was refused.
 
 ---
 

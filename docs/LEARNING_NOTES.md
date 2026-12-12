@@ -1201,3 +1201,12 @@ The app (database, Redis, Fargate, load balancer) is created and destroyed on de
 `partialPrefetching` (in `next.config.ts`) lets Next.js prerender a page while prefetching it, and during that prerender `cookies()` can already resolve. So code that runs after reading a cookie isn't guaranteed to be request-time any more. The staff helper read the cookie, then called support-api, and `fetch` reads the clock; `getCustomer` read the cookie, then `jwtVerify` checked the token's expiry against the clock. Both now `await io()` (from `next/cache`, Next.js 16.3+) right after reading the cookie, which tells Next.js that everything after it belongs to the real request. Each fix is in one shared helper, so every page that uses the helper is covered.
 
 **Test yourself:** Why didn't awaiting `cookies()` alone make the code after it dynamic? Why put `io()` in `asStaff` rather than in each page?
+
+### What the apply taught (2026-12-12)
+
+- **Service control policies (SCPs) beat IAM.** The account belongs to an AWS Organization. Its SCP refused `s3:CreateBucket` in us-east-1 and ap-south-1 even for an AdministratorAccess user, because an explicit deny anywhere wins. It allowed ap-southeast-2. Read an AccessDenied message to the end: "explicit deny in a service control policy" means nothing inside the account can fix it.
+- **A failed apply can leave nothing behind, or half.** The bucket was the first resource, so the failed runs created nothing. In a stack with independent resources, the ones that succeeded stay, and the state records them, so the next apply finishes the rest.
+- **The CLI and Terraform choose regions separately.** Terraform used Sydney from the code; the `aws` CLI used the profile's default (us-east-1) and was refused. `aws configure set region ...` fixed the CLI.
+- **`plan` after `apply` said "No changes."**, and "Releasing state lock" showed the lock file at work.
+
+**Test yourself:** An admin user gets "explicit deny in a service control policy". Who can fix it? Why did changing `-var region=...` on bootstrap work without editing the code, and why did the defaults still have to change before foundation?
