@@ -1244,3 +1244,14 @@ Each is one Terraform resource. The price is per hour of existence, not per use:
 6. Valkey has a security group, TLS and a password. Why all three?
 7. `terraform destroy` on this stack: what is lost, and what would you change before keeping real data?
 8. Why are two AZs needed even for a single database instance?
+
+### What the apply taught (2026-12-13)
+
+- **"No changes." can catch your own mistakes.** The second `plan` wanted to update the parameter group, although nobody had touched it. `rds.force_ssl` is a static parameter, applied only on restart, so AWS stores it as `pending-reboot`. The code said `immediate`, so every plan would have shown a change. Writing what AWS actually stores made the diff go away.
+- **A dead-letter queue, seen working.** Three receives without a delete (the receive count rose 1, 2, 3), and on the fourth attempt SQS moved the message to the dead-letter queue. `--visibility-timeout 0` on a receive makes a test take seconds instead of 15 minutes.
+- **Private really means private.** From a terminal inside the VPC, using the app's security group, Postgres answered at a private 10.20.10.x address over TLS 1.3, and Valkey answered "NOAUTH": reachable, encrypted and locked.
+- **Encrypted isn't the same as verified.** `openssl` couldn't verify the RDS certificate chain. `sslmode=require` encrypts but doesn't check who's answering; `verify-full` with Amazon's CA bundle does.
+- **Delete what you added by hand before `destroy`.** The CloudShell VPC environment put a network interface in the subnet. Terraform didn't create it, so it can't remove it, and the subnet can't be deleted while it exists.
+- **Git Bash rewrites `/paths`.** It turned `/support-agent/` into a Windows path; `MSYS_NO_PATHCONV=1` turns that off for one command.
+
+**Test yourself:** Why did `plan` show a change nobody made, and what does that tell you about `plan` as a check? What's the difference between `sslmode=require` and `verify-full`, and what does each protect against?

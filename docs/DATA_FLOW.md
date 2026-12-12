@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 9.2 (Network, RDS, ElastiCache and SQS; written, not applied), 2026-12-12.
+**Last updated:** after Step 9.2 (Network, RDS, ElastiCache and SQS), 2026-12-13.
 
 ---
 
@@ -501,12 +501,12 @@ flowchart LR
     found -->|creates| budget["AWS Budget $10/month<br/>50 · 80 · 100% actual, 100% forecast"]
     found -->|creates| ecr["ECR repositories<br/>backend · store-api · web<br/>immutable tags, scan on push, keep 10"]
     budget -->|"alert emails"| mail["Owner's inbox"]
-    owner -.->|"terraform apply / destroy (9.2, written)"| appstack["infra/app"]
-    appstack -.->|"state (9.2)"| bucket
+    owner -->|"terraform apply / destroy, on demand"| appstack["infra/app"]
+    appstack -->|state| bucket
     ci["GitHub Actions (9.4, OIDC)"] -.->|"push images"| ecr
 ```
 
-The app stack (Step 9.2, D-049), written and validated, not applied yet, so every part is drawn as planned:
+The app stack (Step 9.2, D-049). Created and destroyed on demand: applied, checked and destroyed on 2026-12-13, so it doesn't exist between test sessions. Arrows from the containers stay dashed until 9.3 runs them:
 
 ```mermaid
 flowchart LR
@@ -579,5 +579,5 @@ flowchart LR
 | 8.3 | §10: `--system single` runs one agent with every tool (the Step 3.2 graph, now with an optional checkpointer so it pauses for approvals) under the same policy, for comparison; `--ci` runs the CI subset. New §11: the GitHub Actions workflow and `support-eval gate` (written, not yet run on GitHub). Nothing in the running system's flow changed. |
 | 8.3 fix | §3: the final answer passes `internal_names.plain()` in `finish()`, which replaces worker and tool names (`refund_desk` → "our refunds team") before any reply leaves the agents (D-047). |
 | 9.1 | New §12: the AWS foundation in `infra/`: `bootstrap` (the S3 state bucket, local state) and `foundation` (a $20 monthly budget with email alerts, three ECR repositories), state in S3 with a native lock file. Applied by the owner on 2026-12-12 in `ap-southeast-2` (the account's organization refuses us-east-1), with a $10 budget; the arrows are solid. Nothing in the running system's flow changed. |
-| 9.2 | §12 gains the app stack: a VPC with public subnets (containers, 9.3) and private ones (RDS Postgres, Valkey) with no NAT, security groups that let only the app reach the data services, the SQS queue and dead-letter queue, and the secrets in SSM. Written and validated; drawn dashed until the owner applies it. Nothing in the running system's flow changed. |
+| 9.2 | §12 gains the app stack: a VPC with public subnets (containers, 9.3) and private ones (RDS Postgres, Valkey) with no NAT, security groups that let only the app reach the data services, the SQS queue and dead-letter queue, and the secrets in SSM. Applied, checked (TLS to both data services from inside the VPC, the dead-letter queue after 3 receives) and destroyed by the owner on 2026-12-13; it exists only during test sessions, and the container arrows stay dashed until 9.3. Nothing in the running system's flow changed. |
 

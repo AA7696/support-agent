@@ -17,9 +17,12 @@ resource "aws_db_parameter_group" "main" {
   family = "postgres${var.db_engine_version}"
 
   # Refuse unencrypted connections (the default in 17; written down so it stays).
+  # A static parameter: AWS records it as pending-reboot, and anything else here shows
+  # up as a change on every plan.
   parameter {
-    name  = "rds.force_ssl"
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 }
 

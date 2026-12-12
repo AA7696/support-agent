@@ -710,7 +710,7 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - The CLI profile's default region had to be set to ap-southeast-2: with us-east-1 the ECR read was refused.
 
 ## D-049 The app stack's network, data services and secrets
-- **Status:** Accepted, 2026-12-12 (Step 9.2). Written and validated; not applied yet.
+- **Status:** Accepted, 2026-12-12 (Step 9.2). Applied, checked and destroyed by the owner on 2026-12-13.
 - **Decision:**
   - **Stack:** `infra/app/`, with state at `app/terraform.tfstate`, created and destroyed on demand (D-014). The network lives here too: it's free, and one `destroy` removes everything.
   - **Network:**
@@ -772,6 +772,18 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - Valkey `cache.t4g.micro`: $0.0192 an hour
   - **about $0.048 an hour, or $1.15 a day, while the stack exists**
   - public IPv4 (9.3): $0.005 an hour each
+- **Checked live (2026-12-13, ap-southeast-2):**
+  - 39 resources applied; the organization's rules allowed RDS, ElastiCache, SQS and SSM in Sydney.
+  - The second `plan` wanted to update the parameter group: `rds.force_ssl` is static, and AWS records it as `pending-reboot`. The code now says so, and `plan` says "No changes."
+  - RDS: Postgres 17.9, `PubliclyAccessible: false`, available.
+  - SSM: the 7 parameter names, listed without values.
+  - SQS: three receives (counts 1, 2, 3), then the message moved to the dead-letter queue.
+  - From a CloudShell VPC environment (private subnet, `app` group), Postgres answered over TLSv1.3 at 10.20.10.205.
+  - Valkey answered `-NOAUTH Authentication required.` over TLS.
+  - `openssl` couldn't verify the RDS certificate chain (Amazon's RDS root CA isn't in its trust store). The app's `sslmode=require` encrypts without checking the server; `verify-full` with Amazon's CA bundle in the image is a choice for 9.3.
+  - The CloudShell VPC environment had to be deleted before `destroy`: it holds a network interface in the subnet.
+  - `terraform destroy`: 39 destroyed.
+  - **Git Bash** rewrites `/support-agent/` into a Windows path, so SSM commands need `MSYS_NO_PATHCONV=1` (README).
 
 ---
 

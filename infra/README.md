@@ -92,13 +92,15 @@ terraform apply       # RDS takes about 5-10 minutes, Valkey about 10
 terraform plan        # must say: No changes.
 ```
 
+**Git Bash on Windows** rewrites arguments that start with `/` into Windows paths, so prefix the SSM commands below with `MSYS_NO_PATHCONV=1`, as shown. PowerShell and Linux don't need it.
+
 **The OpenAI key** never goes through Terraform. Terraform makes the parameter with the
 placeholder `set-me` and never changes it again. After each fresh apply, set the real key
 yourself. It isn't echoed and stays out of your shell history:
 
 ```
 read -rs OPENAI_KEY        # paste the key, press Enter
-aws ssm put-parameter --name /support-agent/OPENAI_API_KEY --type SecureString --overwrite --value "$OPENAI_KEY"
+MSYS_NO_PATHCONV=1 aws ssm put-parameter --name /support-agent/OPENAI_API_KEY --type SecureString --overwrite --value "$OPENAI_KEY"
 unset OPENAI_KEY
 ```
 
@@ -110,7 +112,7 @@ unset OPENAI_KEY
    ```
 2. The secret names exist. This lists names only, never values:
    ```
-   aws ssm get-parameters-by-path --path /support-agent/ --query "Parameters[].Name"
+   MSYS_NO_PATHCONV=1 aws ssm get-parameters-by-path --path /support-agent/ --query "Parameters[].Name"
    ```
 3. The queue round trip:
    ```
