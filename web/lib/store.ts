@@ -1,5 +1,7 @@
 import "server-only";
 
+import { io } from "next/cache";
+
 import { config } from "./config";
 
 // The shop's own data, read from store_api with the shop's service token. Only this
@@ -28,6 +30,10 @@ export const DEMO_CUSTOMERS = [
 ];
 
 async function storeGet<T>(path: string): Promise<T> {
+  // Store data is live (no-store), and fetch reads the clock. Without a cookie in front
+  // of it (the product list), the prerender would reach the fetch: stop it here, so the
+  // read belongs to the real request (otherwise: "unstable value Date.now()").
+  await io();
   const response = await fetch(`${config.storeApiUrl}${path}`, {
     headers: { Authorization: `Bearer ${config.storeApiToken()}` },
     cache: "no-store",
