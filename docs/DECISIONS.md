@@ -709,6 +709,70 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - The organization's rule allowed Budgets (a global API) and ECR in Sydney.
   - The CLI profile's default region had to be set to ap-southeast-2: with us-east-1 the ECR read was refused.
 
+## D-049 The app stack's network, data services and secrets
+- **Status:** Accepted, 2026-12-12 (Step 9.2). Written and validated; not applied yet.
+- **Decision:**
+  - **Stack:** `infra/app/`, with state at `app/terraform.tfstate`, created and destroyed on demand (D-014). The network lives here too: it's free, and one `destroy` removes everything.
+  - **Network:**
+    - one VPC `10.20.0.0/16` across 2 AZs
+    - 2 public subnets (load balancer and containers, 9.3) routed to an internet gateway
+    - 2 private subnets (RDS, Valkey) with no route out or in
+    - **no NAT gateway**
+    - public IPs only where a service asks for one
+  - **Security groups name each other:**
+    - `db` allows 5432 only from `app`
+    - `redis` allows 6379 only from `app`
+    - `app` allows everything out and nothing in, until 9.3 adds the load balancer
+    - the VPC's default group has no rules
+  - **RDS:**
+    - Postgres 17 (newest minor) on `db.t4g.micro`, single-AZ
+    - 20 GB gp3, encrypted
+    - `rds.force_ssl=1`, so URLs carry `sslmode=require`
+    - not publicly accessible, 1-day backups
+    - `support_agent` is created here; `store` is created by `store-reset`
+    - the apps connect as the master user `support` for now (one user per service is later work, D-021)
+  - **On destroy:** no final snapshot and no deletion protection. This **replaces D-014's "final RDS snapshot first"** while the data is test data; switch both back before keeping real data.
+  - **Valkey:**
+    - ElastiCache Valkey (version a variable, default 8.1; check the region's list first) on one `cache.t4g.micro`
+    - TLS in transit (`rediss://`), encrypted at rest
+    - an auth token on top of the security group
+    - no snapshots
+  - **SQS:**
+    - `support-agent-agent-runs`: 300 s visibility, 20 s long polling, SSE-SQS
+    - `support-agent-agent-runs-dlq`: 14 days retention, takes a job after 3 receives, allows only `agent-runs` as a source
+
+    These match ElasticMQ (D-019).
+  - **Secrets** are SSM SecureStrings (Standard, AWS-managed key) under `/support-agent/`, named after the settings they fill:
+    - `DATABASE_URL`, `STORE_DATABASE_URL` and `REDIS_URL` are built from the endpoints and generated passwords
+    - `JWT_SECRET`, `CUSTOMER_TOKEN_SECRET` and `STORE_API_TOKEN` are generated
+
+    Generated values live in the encrypted, private state.
+  - **`OPENAI_API_KEY`:** Terraform creates the parameter with a placeholder and ignores its value forever. The owner sets it with `aws ssm put-parameter`, so the key never enters state or git.
+  - **Checkpoint for private services:** a CloudShell VPC environment with `openssl s_client`. Its documented tools don't include `psql` or `redis-cli`, and in a VPC it has no internet, so pgvector and the migrations are tested from a container in 9.3.
+- **Why:**
+  - A NAT gateway would cost more than the $10 budget on its own.
+  - Containers in public subnets with an inbound rule only from the load balancer are safe and cheap. The data services never need the internet.
+  - Two AZs is RDS's rule.
+  - Security groups that name each other survive IP changes.
+  - The smallest instances are fine for a demo.
+  - A test-data database doesn't need snapshots that cost money and need cleaning up.
+  - TLS plus an auth token means a wrong security group alone doesn't expose Redis.
+  - Keeping the OpenAI key out of Terraform keeps a paid credential out of the state file.
+- **Alternatives:**
+  - a NAT gateway (the production norm)
+  - a NAT instance (cheap, but a server to run)
+  - interface endpoints per service ($0.013 an hour per AZ in Sydney each, and they don't reach OpenAI)
+  - ElastiCache Serverless (minimum charge, TLS required)
+  - Aurora Serverless v2 (higher floor)
+  - RDS-managed master password in Secrets Manager ($0.40 per secret a month)
+  - a bastion host for checks (a server to run)
+- **Cost (AWS price list, ap-southeast-2, 2026-12-12):**
+  - RDS `db.t4g.micro` single-AZ: $0.025 an hour
+  - gp3: $0.138 per GB-month, so about $0.004 an hour for 20 GB
+  - Valkey `cache.t4g.micro`: $0.0192 an hour
+  - **about $0.048 an hour, or $1.15 a day, while the stack exists**
+  - public IPv4 (9.3): $0.005 an hour each
+
 ---
 
 ## Open questions

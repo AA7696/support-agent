@@ -1210,3 +1210,37 @@ The app (database, Redis, Fargate, load balancer) is created and destroyed on de
 - **`plan` after `apply` said "No changes."**, and "Releasing state lock" showed the lock file at work.
 
 **Test yourself:** An admin user gets "explicit deny in a service control policy". Who can fix it? Why did changing `-var region=...` on bootstrap work without editing the code, and why did the defaults still have to change before foundation?
+
+## Step 9.2: Network, RDS, ElastiCache and SQS
+
+**A VPC is your own network inside AWS.**
+- **Subnets** split it up, each subnet inside one Availability Zone.
+- A **public subnet** has a route to the internet gateway. A **private subnet** has no route out, so nothing on the internet can reach anything in it, whatever else goes wrong.
+- The data services (Postgres and Valkey) live in private subnets. The containers (Step 9.3) live in public subnets, because they must call OpenAI.
+
+**Security groups are per-resource firewalls.** The database's group says "port 5432, only from the app's group". It names another group, not addresses, so the rule stays right when containers restart with new IPs. Rules only allow, never deny, so a group with no rules lets nothing in.
+
+**The NAT trap.** A NAT gateway lets private subnets reach the internet. It's the production norm, but it costs about $43 a month before any traffic. Here the containers sit in public subnets with public IPs ($0.005 an hour each), and their security group lets in only the load balancer. They're just as unreachable, for a tenth of the price.
+
+**Managed data services:**
+- **RDS** runs Postgres: patches, backups, encryption.
+- **ElastiCache** runs Valkey, the open-source fork of Redis that speaks the same protocol, so the code doesn't change.
+- **SQS** is the real queue ElasticMQ imitated.
+
+Each is one Terraform resource. The price is per hour of existence, not per use: an idle database costs the same as a busy one.
+
+**Defence in depth.** Valkey is private, behind a security group, and also needs TLS and a password. Postgres refuses connections without TLS (`rds.force_ssl`). Any one layer can be misconfigured without exposing the data.
+
+**Secrets.** SSM Parameter Store holds them as encrypted SecureStrings, and containers read them at start. Terraform generates the internal ones (database password, JWT secret), so no person ever sees them. The OpenAI key is a paid outside credential, so it never goes through Terraform: Terraform only creates an empty slot and ignores its value forever.
+
+**Testing what you can't reach.** A private database can't be tested from your laptop, which is the point. A CloudShell VPC environment puts a terminal inside the VPC. `openssl s_client` proves the connection and its TLS without any extra tools.
+
+### Test yourself
+1. What makes a subnet "public"? Is a resource in a public subnet reachable from the internet automatically?
+2. Why does the database's security group name the app's security group instead of an IP range?
+3. Why no NAT gateway, and what keeps the containers safe without one?
+4. An idle RDS instance and a busy one: which costs more per hour?
+5. Why does the OpenAI key bypass Terraform, while the database password doesn't?
+6. Valkey has a security group, TLS and a password. Why all three?
+7. `terraform destroy` on this stack: what is lost, and what would you change before keeping real data?
+8. Why are two AZs needed even for a single database instance?

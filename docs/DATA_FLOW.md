@@ -6,7 +6,7 @@ Diagrams are Mermaid. GitHub renders them. In VS Code, use the Markdown preview 
 
 Legend: solid arrow = built and used · dashed arrow = planned (the step that adds it is in the label) · grey box = running but not used yet.
 
-**Last updated:** after Step 9.1 (Terraform basics and budget alerts), 2026-12-11.
+**Last updated:** after Step 9.2 (Network, RDS, ElastiCache and SQS; written, not applied), 2026-12-12.
 
 ---
 
@@ -501,9 +501,33 @@ flowchart LR
     found -->|creates| budget["AWS Budget $10/month<br/>50 · 80 · 100% actual, 100% forecast"]
     found -->|creates| ecr["ECR repositories<br/>backend · store-api · web<br/>immutable tags, scan on push, keep 10"]
     budget -->|"alert emails"| mail["Owner's inbox"]
-    app["infra/app (9.2–9.3)<br/>network · RDS · Redis · SQS · Fargate · ALB"] -.->|"state (9.2)"| bucket
+    owner -.->|"terraform apply / destroy (9.2, written)"| appstack["infra/app"]
+    appstack -.->|"state (9.2)"| bucket
     ci["GitHub Actions (9.4, OIDC)"] -.->|"push images"| ecr
-    app -.->|"Fargate pulls images (9.3)"| ecr
+```
+
+The app stack (Step 9.2, D-049), written and validated, not applied yet, so every part is drawn as planned:
+
+```mermaid
+flowchart LR
+    internet(("Internet<br/>customers · OpenAI"))
+    subgraph vpc["VPC 10.20.0.0/16 (2 AZs)"]
+        subgraph public["public subnets (route to the internet gateway)"]
+            app["containers (9.3)<br/>sg app: out anywhere, in only from the ALB"]
+        end
+        subgraph private["private subnets (no route out or in)"]
+            rds[("RDS Postgres 17<br/>support_agent · store<br/>TLS required")]
+            valkey[("Valkey<br/>TLS + auth token")]
+        end
+    end
+    sqs["SQS agent-runs<br/>→ agent-runs-dlq after 3 receives"]
+    ssm["SSM /support-agent/*<br/>DATABASE_URL · REDIS_URL · secrets<br/>OPENAI_API_KEY set by hand"]
+    app -.->|"5432, sg db allows only app (9.3)"| rds
+    app -.->|"6379, sg redis allows only app (9.3)"| valkey
+    app -.->|"send / receive jobs (9.3)"| sqs
+    app -.->|"secrets at start (9.3)"| ssm
+    app -.->|"OpenAI calls, through the internet gateway (9.3)"| internet
+    ecr["ECR"] -.->|"images (9.3)"| app
 ```
 
 ## 9. Where it is heading
@@ -555,4 +579,5 @@ flowchart LR
 | 8.3 | §10: `--system single` runs one agent with every tool (the Step 3.2 graph, now with an optional checkpointer so it pauses for approvals) under the same policy, for comparison; `--ci` runs the CI subset. New §11: the GitHub Actions workflow and `support-eval gate` (written, not yet run on GitHub). Nothing in the running system's flow changed. |
 | 8.3 fix | §3: the final answer passes `internal_names.plain()` in `finish()`, which replaces worker and tool names (`refund_desk` → "our refunds team") before any reply leaves the agents (D-047). |
 | 9.1 | New §12: the AWS foundation in `infra/`: `bootstrap` (the S3 state bucket, local state) and `foundation` (a $20 monthly budget with email alerts, three ECR repositories), state in S3 with a native lock file. Applied by the owner on 2026-12-12 in `ap-southeast-2` (the account's organization refuses us-east-1), with a $10 budget; the arrows are solid. Nothing in the running system's flow changed. |
+| 9.2 | §12 gains the app stack: a VPC with public subnets (containers, 9.3) and private ones (RDS Postgres, Valkey) with no NAT, security groups that let only the app reach the data services, the SQS queue and dead-letter queue, and the secrets in SSM. Written and validated; drawn dashed until the owner applies it. Nothing in the running system's flow changed. |
 

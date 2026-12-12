@@ -64,6 +64,88 @@ During an apply, a `foundation/terraform.tfstate.tflock` object appears next to 
 in the bucket and disappears afterwards. A second `plan` started at the same time waits
 with "Error acquiring the state lock".
 
+## The app stack (Step 9.2 on): created and destroyed on demand
+
+It holds the network, Postgres (RDS), Valkey (ElastiCache), the SQS queues and the secrets
+in SSM. **It costs about $0.048 an hour while it exists** (Sydney prices, checked
+2026-12-12):
+
+| Resource | Price |
+|---|---|
+| RDS `db.t4g.micro` | $0.025 an hour |
+| 20 GB gp3 storage | $0.004 an hour |
+| Valkey `cache.t4g.micro` | $0.0192 an hour |
+| VPC, SQS, SSM Standard | free or within the free tier |
+
+Step 9.3 adds the load balancer and containers. Destroy the stack when you're done.
+
+```
+export AWS_PROFILE=support-agent
+cd infra/app
+
+# Once: which Valkey versions Sydney offers. Set valkey_version if 8.1 isn't listed.
+aws elasticache describe-cache-engine-versions --engine valkey --query "CacheEngineVersions[].EngineVersion"
+
+terraform init -backend-config="bucket=$(terraform -chdir=../bootstrap output -raw state_bucket)"
+terraform plan        # Plan: 39 to add
+terraform apply       # RDS takes about 5-10 minutes, Valkey about 10
+terraform plan        # must say: No changes.
+```
+
+**The OpenAI key** never goes through Terraform. Terraform makes the parameter with the
+placeholder `set-me` and never changes it again. After each fresh apply, set the real key
+yourself. It isn't echoed and stays out of your shell history:
+
+```
+read -rs OPENAI_KEY        # paste the key, press Enter
+aws ssm put-parameter --name /support-agent/OPENAI_API_KEY --type SecureString --overwrite --value "$OPENAI_KEY"
+unset OPENAI_KEY
+```
+
+**Checks:**
+
+1. The database isn't public. This should print `False`:
+   ```
+   aws rds describe-db-instances --db-instance-identifier support-agent --query "DBInstances[0].PubliclyAccessible"
+   ```
+2. The secret names exist. This lists names only, never values:
+   ```
+   aws ssm get-parameters-by-path --path /support-agent/ --query "Parameters[].Name"
+   ```
+3. The queue round trip:
+   ```
+   Q=$(terraform output -raw sqs_queue_url)
+   aws sqs send-message --queue-url "$Q" --message-body hello
+   aws sqs receive-message --queue-url "$Q"
+   ```
+   The message comes back. Don't delete it. Receive it twice more, 5 minutes apart,
+   because the visibility timeout is 300 s. After the third receive it moves to the
+   dead-letter queue: check with `aws sqs receive-message --queue-url "$(terraform output -raw sqs_dlq_url)"`.
+4. **From inside the VPC.** Your laptop can't reach the database or Valkey; that's by design.
+   1. In the AWS console, open **CloudShell → Actions → Create VPC environment**.
+   2. Choose the VPC, one **private** subnet, and the security group from
+      `terraform output app_security_group_id`.
+   3. In that shell, run the two commands below with the endpoints from
+      `terraform output db_endpoint` and `terraform output redis_endpoint`.
+
+   ```
+   openssl s_client -starttls postgres -connect <db_endpoint>:5432 -brief </dev/null
+   # expect: CONNECTION ESTABLISHED ... Protocol version: TLSv1.3
+   printf 'PING\r\n' | openssl s_client -connect <redis_endpoint>:6379 -quiet 2>/dev/null
+   # expect: -NOAUTH Authentication required. (reachable over TLS, and the password is enforced)
+   ```
+   The VPC environment has no internet and no route to AWS APIs, so it can't install `psql`
+   or read SSM. The migrations and pgvector are tested in 9.3, from a container.
+
+**Destroy** when finished. This takes about 10 minutes, and the bill stops:
+
+```
+terraform destroy
+```
+
+Destroying deletes the data, because no final snapshot is taken (D-049). The next apply
+makes new passwords and a new database; set the OpenAI key again.
+
 ## Rules
 
 - **Who runs what:** anyone may run `fmt`, `validate` and `plan`. Only the owner runs
