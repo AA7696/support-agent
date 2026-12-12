@@ -1,5 +1,6 @@
 import "server-only";
 
+import { io } from "next/cache";
 import { cookies } from "next/headers";
 import { cache } from "react";
 import { redirect } from "next/navigation";
@@ -35,6 +36,10 @@ export async function clearStaffToken(): Promise<void> {
 export async function asStaff(path: string, init: RequestInit = {}): Promise<Response | null> {
   const token = await staffToken();
   if (!token) return null;
+  // partialPrefetching lets cookies() resolve during a prefetch's prerender, and fetch
+  // reads the clock. A staff request always belongs to the real request, so stop the
+  // prerender here (otherwise: "unstable value Date.now() while prerendering").
+  await io();
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
   return fetch(`${config.supportApiUrl}${path}`, { ...init, headers, cache: "no-store" });

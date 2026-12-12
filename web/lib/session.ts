@@ -1,6 +1,7 @@
 import "server-only";
 
 import { jwtVerify, SignJWT } from "jose";
+import { io } from "next/cache";
 import { cookies } from "next/headers";
 import { cache } from "react";
 
@@ -23,6 +24,9 @@ function key(): Uint8Array {
 export const getCustomer = cache(async (): Promise<Customer | null> => {
   const token = (await cookies()).get(COOKIE)?.value;
   if (!token) return null;
+  // jwtVerify reads the clock (expiry), and partialPrefetching can resolve cookies()
+  // during a prefetch's prerender: who is logged in belongs to the real request.
+  await io();
   try {
     const { payload } = await jwtVerify(token, key(), { algorithms: ["HS256"], audience: "store" });
     if (typeof payload.sub !== "string" || typeof payload.name !== "string") return null;

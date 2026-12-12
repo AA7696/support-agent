@@ -1195,3 +1195,9 @@ The app (database, Redis, Fargate, load balancer) is created and destroyed on de
 7. A budget alert fired at 80%. What has it done to your resources, and what should you do?
 8. Why use immutable ECR tags? What breaks if `latest` can be overwritten?
 9. Why shouldn't Terraform run with root access keys? What replaces stored keys in CI?
+
+### Fix: "unstable value Date.now() while prerendering" on the dashboard (2026-12-12)
+
+`partialPrefetching` (in `next.config.ts`) lets Next.js prerender a page while prefetching it, and during that prerender `cookies()` can already resolve. So code that runs after reading a cookie isn't guaranteed to be request-time any more. The staff helper read the cookie, then called support-api, and `fetch` reads the clock; `getCustomer` read the cookie, then `jwtVerify` checked the token's expiry against the clock. Both now `await io()` (from `next/cache`, Next.js 16.3+) right after reading the cookie, which tells Next.js that everything after it belongs to the real request. Each fix is in one shared helper, so every page that uses the helper is covered.
+
+**Test yourself:** Why didn't awaiting `cookies()` alone make the code after it dynamic? Why put `io()` in `asStaff` rather than in each page?
