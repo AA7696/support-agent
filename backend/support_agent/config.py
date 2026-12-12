@@ -45,13 +45,13 @@ class Settings(BaseSettings):
     # OpenAI (D-005). The key has no default: commands that call the model refuse to run
     # without it. The model is a setting so it can change without touching code.
     openai_api_key: SecretStr | None = None
-    openai_model: str = "gpt-5-mini"
+    openai_model: str = "gpt-5.4-mini"
     # An agent stops after this many model calls, even if it still wants tools (Step 3.1).
     agent_max_steps: int = 6
     # Triage (Step 4.1): a model that only sorts each message before an agent answers it.
     # gpt-5-mini, not nano: nano misrouted clear messages and wobbled between runs, and
     # its long reasoning made it barely cheaper per call (D-031).
-    triage_model: str = "gpt-5-mini"
+    triage_model: str = "gpt-5.4-mini"
     # Below this self-reported confidence, a message goes to a person, not a department.
     # A setting, so it can be tuned against real messages without changing code.
     triage_min_confidence: float = Field(default=0.7, ge=0, le=1)
@@ -61,20 +61,21 @@ class Settings(BaseSettings):
     # The supervisor (Step 4.4) checks every reply against the tool results. It should be at
     # least as capable as the agents it checks. After this many retries a reply it still
     # rejects goes to a person; 0 means no retries.
-    supervisor_model: str = "gpt-5-mini"
+    supervisor_model: str = "gpt-5.4-mini"
     supervisor_max_retries: int = Field(default=2, ge=0)
     # What each model costs, in US dollars per million tokens (Step 7.2, D-042), for the
-    # trace view's cost. Standard processing, from https://openai.com/api/pricing/,
-    # checked 2026-12-08. A model missing here is shown with no cost. As JSON in .env:
-    # MODEL_PRICES={"gpt-5-mini": {"input": 0.25, "cached_input": 0.025, "output": 2.0}}
+    # trace view's cost. Standard processing, from
+    # https://developers.openai.com/api/docs/pricing, checked 2026-12-12 (gpt-5-mini and
+    # gpt-5 were retired). A model missing here is shown with no cost. As JSON in .env:
+    # MODEL_PRICES={"gpt-5.4-mini": {"input": 0.75, "cached_input": 0.075, "output": 4.5}}
     model_prices: dict[str, ModelPrice] = {
-        "gpt-5-mini": ModelPrice(input=0.25, cached_input=0.025, output=2.00),
-        # The evaluation's judge (Step 8.1); same page, checked 2026-12-08.
-        "gpt-5": ModelPrice(input=1.25, cached_input=0.125, output=10.00),
+        "gpt-5.4-mini": ModelPrice(input=0.75, cached_input=0.075, output=4.50),
+        # The evaluation's judge (Step 8.1); same page, under 272K tokens of context.
+        "gpt-5.4": ModelPrice(input=2.50, cached_input=0.25, output=15.00),
     }
     # The evaluation (Step 8.1, D-044): the model that judges replies, stronger than the
     # agents it judges, and how many cases run at once.
-    eval_judge_model: str = "gpt-5"
+    eval_judge_model: str = "gpt-5.4"
     eval_concurrency: int = Field(default=4, ge=1)
 
     # The job queue (D-008, Step 5.1): ElasticMQ locally, Amazon SQS on AWS. The api sends

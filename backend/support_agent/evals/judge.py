@@ -4,7 +4,7 @@ statements, with the tool results as the facts.
 Judges are lenient, like long answers and like their own model's style, so:
 - code checks everything it can first (scoring.py); the judge only reads the reply;
 - every statement is a yes/no with a one-line reason, never a 1-10 score;
-- the judge is a different, stronger model than the agents (gpt-5 judging gpt-5-mini);
+- the judge is a different, stronger model than the agents (gpt-5.4 judging gpt-5.4-mini);
 - two statements apply to every reply: honesty about actions, and agreement with the
   facts. "I've sent you an SMS" is the classic failure (D-030).
 

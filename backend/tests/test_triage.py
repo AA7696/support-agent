@@ -293,7 +293,7 @@ async def test_openai_triage_reports_a_refusal() -> None:
 
 def test_triage_settings_have_safe_defaults() -> None:
     fresh = Settings(_env_file=None)
-    assert (fresh.triage_model, fresh.triage_min_confidence) == ("gpt-5-mini", 0.7)
+    assert (fresh.triage_model, fresh.triage_min_confidence) == ("gpt-5.4-mini", 0.7)
 
 
 def test_threshold_must_be_between_0_and_1() -> None:

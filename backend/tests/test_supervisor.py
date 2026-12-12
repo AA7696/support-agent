@@ -399,9 +399,9 @@ async def test_openai_supervisor_reports_a_refusal() -> None:
 
 
 def test_supervisor_settings_have_safe_defaults() -> None:
-    assert (settings.supervisor_model, settings.supervisor_max_retries) == ("gpt-5-mini", 2)
+    assert (settings.supervisor_model, settings.supervisor_max_retries) == ("gpt-5.4-mini", 2)
     args = ask_cli.parse_args(["Hi"])
-    assert (args.supervisor_model, args.max_retries) == ("gpt-5-mini", 2)
+    assert (args.supervisor_model, args.max_retries) == ("gpt-5.4-mini", 2)
 
 
 async def test_command_prints_each_round_and_the_problems() -> None:
