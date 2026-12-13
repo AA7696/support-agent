@@ -45,3 +45,19 @@ variable "valkey_version" {
   type        = string
   default     = "8.1"
 }
+
+variable "image_tag" {
+  description = "Which images to run: the commit hash infra/push-images.sh printed (Step 9.3). Set it in terraform.tfvars."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{7,40}$", var.image_tag))
+    error_message = "image_tag is a commit hash, as infra/push-images.sh prints it."
+  }
+}
+
+variable "worker_max_count" {
+  description = "The most workers the queue may scale to."
+  type        = number
+  default     = 3
+}

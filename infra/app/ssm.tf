@@ -16,21 +16,30 @@ resource "random_password" "customer_token" {
   special = false
 }
 
+resource "random_password" "session" {
+  length  = 64
+  special = false
+}
+
 resource "random_password" "store_api_token" {
   length  = 48
   special = false
 }
 
 locals {
+  db_tls  = "sslmode=verify-full&sslrootcert=/etc/ssl/rds-global-bundle.pem"
   db_base = "postgresql+psycopg://${aws_db_instance.main.username}:${random_password.db.result}@${aws_db_instance.main.address}:${aws_db_instance.main.port}"
 
   secrets = {
-    DATABASE_URL          = "${local.db_base}/support_agent?sslmode=require"
-    STORE_DATABASE_URL    = "${local.db_base}/store?sslmode=require"
+    # verify-full: encrypted, and the server must prove it's the real RDS (Amazon's CA
+    # bundle is in the images, D-050).
+    DATABASE_URL          = "${local.db_base}/support_agent?${local.db_tls}"
+    STORE_DATABASE_URL    = "${local.db_base}/store?${local.db_tls}"
     REDIS_URL             = "rediss://:${random_password.redis.result}@${aws_elasticache_replication_group.main.primary_endpoint_address}:6379/0"
     JWT_SECRET            = random_password.jwt.result
     CUSTOMER_TOKEN_SECRET = random_password.customer_token.result
     STORE_API_TOKEN       = random_password.store_api_token.result
+    SESSION_SECRET        = random_password.session.result # web's own login cookie (D-041)
   }
 }
 

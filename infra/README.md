@@ -171,6 +171,69 @@ terraform destroy
 Destroying deletes the data, because no final snapshot is taken (D-049). The next apply
 makes new passwords and a new database; set the OpenAI key again.
 
+## Running the whole system on AWS (Step 9.3b)
+
+The app stack also runs the four apps on ECS Fargate:
+- `web` sits behind the load balancer, and CloudFront serves it over HTTPS.
+- `api` and `store-api` are internal only.
+- The worker scales on the queue.
+
+**It costs about $0.17 an hour while it exists** (D-051). Destroy it after each session.
+
+**Once, on your laptop:** install AWS's Session Manager plugin for Windows (an `.msi` from
+AWS's "Install the Session Manager plugin for the AWS CLI" page). ECS Exec needs it.
+
+**Each session:**
+
+```
+export AWS_PROFILE=support-agent
+cd infra/app
+cp terraform.tfvars.example terraform.tfvars   # once; set image_tag to the tag you pushed
+terraform apply                                # about 90 resources; CloudFront takes 5-10 minutes
+```
+
+Then, in order:
+
+1. **The OpenAI key** (the "OpenAI key" commands above), then restart the two apps that
+   read it:
+   ```
+   aws ecs update-service --cluster support-agent --service api --force-new-deployment --query service.serviceName
+   aws ecs update-service --cluster support-agent --service worker --force-new-deployment --query service.serviceName
+   ```
+2. **The databases,** as one-off tasks that show their output:
+   ```
+   bash ../run-task.sh api alembic upgrade head     # tables, pgvector, the demo-store tenant
+   bash ../run-task.sh store-api store-reset        # the store's database and its seed data
+   ```
+3. **Your staff login,** from a shell inside the running api. Use **PowerShell**, which
+   handles the interactive password prompt:
+   ```
+   $env:AWS_PROFILE = "support-agent"
+   $task = aws ecs list-tasks --cluster support-agent --service-name api --query "taskArns[0]" --output text
+   aws ecs execute-command --cluster support-agent --task $task --container api --interactive --command "support-create-user --email me@demo-store.example.com --name Me --role admin"
+   ```
+4. **Open the site:** `terraform output site_url`.
+
+**Checks:**
+
+- **Customer chat:** the store page loads, the chat shows progress lines, then the reply.
+  That proves SSE through CloudFront and the load balancer.
+- **Staff:** log in, and the inbox updates live.
+- **The load balancer refuses direct visits:**
+  ```
+  curl -m 10 http://$(terraform output -raw alb_dns_name)
+  ```
+  This should time out; only CloudFront's addresses are let in.
+- **Nothing internal is public:** `api` and `store-api` have no load balancer and their
+  security groups admit only our own tasks.
+- **Logs:**
+  ```
+  MSYS_NO_PATHCONV=1 aws logs tail /support-agent/worker --follow
+  ```
+
+**Destroy** when finished: `terraform destroy`. It takes 10-15 minutes, because CloudFront
+has to be disabled before it can be deleted.
+
 ## Rules
 
 - **Who runs what:** anyone may run `fmt`, `validate` and `plan`. Only the owner runs

@@ -140,3 +140,88 @@ resource "aws_vpc_security_group_ingress_rule" "redis_from_app" {
   to_port                      = 6379
   referenced_security_group_id = aws_security_group.app.id
 }
+
+# --- Who may call which service (Step 9.3b, D-051) -------------------------------------
+# Every task has `app` (out to anywhere; let into the database and Valkey). The ones that
+# listen also get one group saying who may call them:
+#   internet -> CloudFront -> alb -> web_in:3000
+#   web -> api_in:8002          (the api is internal: only the web's server calls it)
+#   app -> store_in:8001        (web, api and worker call the store; nothing outside does)
+
+# AWS's own list of CloudFront's addresses: the load balancer accepts nothing else.
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
+resource "aws_security_group" "alb" {
+  name        = "${var.name}-alb"
+  description = "Load balancer: in only from CloudFront, out only to web"
+  vpc_id      = aws_vpc.main.id
+  tags        = { Name = "${var.name}-alb" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "alb_from_cloudfront" {
+  security_group_id = aws_security_group.alb.id
+  description       = "HTTP from CloudFront only"
+  ip_protocol       = "tcp"
+  from_port         = 80
+  to_port           = 80
+  prefix_list_id    = data.aws_ec2_managed_prefix_list.cloudfront.id
+}
+
+resource "aws_vpc_security_group_egress_rule" "alb_to_web" {
+  security_group_id            = aws_security_group.alb.id
+  description                  = "To the web tasks"
+  ip_protocol                  = "tcp"
+  from_port                    = 3000
+  to_port                      = 3000
+  referenced_security_group_id = aws_security_group.web_in.id
+}
+
+resource "aws_security_group" "web_in" {
+  name        = "${var.name}-web-in"
+  description = "web: port 3000 from the load balancer"
+  vpc_id      = aws_vpc.main.id
+  tags        = { Name = "${var.name}-web-in" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "web_from_alb" {
+  security_group_id            = aws_security_group.web_in.id
+  description                  = "From the load balancer"
+  ip_protocol                  = "tcp"
+  from_port                    = 3000
+  to_port                      = 3000
+  referenced_security_group_id = aws_security_group.alb.id
+}
+
+resource "aws_security_group" "api_in" {
+  name        = "${var.name}-api-in"
+  description = "support-api: port 8002 from web only"
+  vpc_id      = aws_vpc.main.id
+  tags        = { Name = "${var.name}-api-in" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "api_from_web" {
+  security_group_id            = aws_security_group.api_in.id
+  description                  = "From the web's server"
+  ip_protocol                  = "tcp"
+  from_port                    = 8002
+  to_port                      = 8002
+  referenced_security_group_id = aws_security_group.web_in.id
+}
+
+resource "aws_security_group" "store_in" {
+  name        = "${var.name}-store-in"
+  description = "store-api: port 8001 from our own tasks only"
+  vpc_id      = aws_vpc.main.id
+  tags        = { Name = "${var.name}-store-in" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "store_from_app" {
+  security_group_id            = aws_security_group.store_in.id
+  description                  = "From web, api and worker"
+  ip_protocol                  = "tcp"
+  from_port                    = 8001
+  to_port                      = 8001
+  referenced_security_group_id = aws_security_group.app.id
+}

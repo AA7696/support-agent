@@ -817,6 +817,60 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - `web/package-lock.json` didn't record `micromatch`'s own `picomatch` 2.x. npm 10.9.4 on Windows accepted it; npm 10.9.9 in the image refused. It was regenerated with the image's npm.
   - `ADD --chmod=644` into a new folder gave the folder the same mode, without the execute bit, so nobody could enter it. The bundle now goes straight into `/etc/ssl`.
 
+## D-051 The apps on ECS Fargate, behind CloudFront
+- **Status:** Accepted, 2026-12-13 (Step 9.3b). Written and validated; not applied yet.
+- **Decision:**
+  - **ECS:** one cluster (Container Insights off) and one service per app, each 1 task, x86_64.
+    - web, api and store-api: 0.25 vCPU / 0.5 GB
+    - worker: 0.25 vCPU / 1 GB
+    - deployment circuit breaker with rollback; ECS Exec enabled
+    - tasks in the public subnets with public IPs (no NAT, D-049)
+  - **Who may call whom:**
+    - every task carries `app` (out anywhere; let into RDS and Valkey)
+    - `web_in` admits 3000 from the ALB
+    - `api_in` admits 8002 from web only
+    - `store_in` admits 8001 from our own tasks
+    - the worker listens on nothing
+  - **Internal names:** Cloud Map private DNS `support-agent.local`, with `api.…:8002` and `store.…:8001` (A records, TTL 10).
+  - **Settings:** plain values in the task definition; secrets as `valueFrom` SSM ARNs. The execution role may read only `/support-agent/*`.
+    - Task roles: ECS Exec for every app; the agent-runs queues for the api and worker only.
+    - `SQS_ENDPOINT_URL` is the real regional endpoint, because unset would fall back to ElasticMQ's address.
+    - Database URLs use `sslmode=verify-full` with the CA bundle from D-050.
+    - New `SESSION_SECRET` for web.
+    - The web task sets `HOSTNAME=0.0.0.0`, because Next.js listens on it.
+  - **Load balancer:** internet-facing ALB.
+    - Security group: HTTP only from CloudFront's managed prefix list.
+    - Listener: 403 by default; forwards only requests carrying CloudFront's secret `X-Origin-Verify` header.
+    - Idle timeout 120 s (SSE).
+    - Health check on `/login`, which calls no API.
+  - **CloudFront:** HTTPS at `*.cloudfront.net` (no domain).
+    - Default behaviour: CachingDisabled + AllViewer (Host forwarded, so Server Actions' origin check passes), all methods, no compression (streams aren't held back), origin read timeout 60 s (the api pings every 15 s).
+    - `/_next/static/*`: CachingOptimized.
+    - PriceClass_200.
+  - **Worker scaling:** steps on SQS `ApproximateNumberOfMessagesVisible`. ≥ 5 for 1 minute adds one, up to 3; 0 for 5 minutes removes one, down to 1. A removed worker's job comes back after the visibility timeout and resumes from its checkpoint (D-036).
+  - **Logs:** CloudWatch, one group per app, 7 days.
+  - **One-off jobs:** `infra/run-task.sh <app> <command>` runs the app's task definition with a different command and prints its logs: `alembic upgrade head`, `store-reset`. Staff users are made through ECS Exec (`support-create-user` prompts for the password).
+- **Why:**
+  - Only web serves browsers (D-041, D-042), so only it is exposed.
+  - Separate services restart and scale on their own.
+  - CloudFront gives HTTPS and a stable name for free.
+  - The prefix list plus the secret header means nobody, not even another CloudFront distribution, can skip it.
+  - verify-full closes the gap the 9.2 check showed.
+  - One-off tasks reuse exactly the deployed image and secrets.
+- **Alternatives:**
+  - one task with all four containers (cheaper by 3 public IPs; no separate scaling)
+  - Service Connect (retries and metrics, an Envoy sidecar per task)
+  - a domain with ACM on the ALB ($0.50 a month zone plus the domain)
+  - a CloudFront VPC origin to a private ALB (needs private subnets with NAT or endpoints for the tasks)
+  - target tracking on backlog per task (smoother, more setup)
+  - scaling to zero (1–2 minutes before the first reply)
+- **Cost (AWS price list, ap-southeast-2, 2026-12-13):**
+  - ALB: $0.0252 an hour + $0.008 per LCU-hour
+  - Fargate x86: $0.04856 per vCPU-hour and $0.00532 per GB-hour, so about $0.062 an hour for the four tasks (ARM would be $0.03885 and $0.00426)
+  - public IPv4: $0.005 an hour each, 6 in all
+  - CloudFront: always-free 1 TB and 10 million requests a month
+  - **with D-049's data services, about $0.17 an hour**
+
 ---
 
 ## Open questions

@@ -35,3 +35,17 @@ output "ssm_prefix" {
   description = "Where the secrets live: aws ssm get-parameters-by-path --path <this> (names only)."
   value       = "/${var.name}/"
 }
+
+output "site_url" {
+  description = "The site, over HTTPS (Step 9.3b)."
+  value       = "https://${aws_cloudfront_distribution.main.domain_name}"
+}
+
+output "cluster_name" {
+  value = aws_ecs_cluster.main.name
+}
+
+output "alb_dns_name" {
+  description = "Should refuse direct visits: only CloudFront may reach it."
+  value       = aws_lb.main.dns_name
+}

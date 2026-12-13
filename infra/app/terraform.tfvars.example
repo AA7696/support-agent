@@ -1,0 +1,2 @@
+# Copy to terraform.tfvars (gitignored). The tag infra/push-images.sh printed:
+image_tag = "cf59912"
