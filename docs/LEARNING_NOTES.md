@@ -1347,3 +1347,19 @@ Each is one Terraform resource. The price is per hour of existence, not per use:
 5. ECS rolls a service back after a bad deploy. Why would the run still have been green without the check in `deploy.sh`?
 6. What does `ignore_changes = [task_definition]` prevent, and what does `image_tag` still control?
 7. Why don't pushes to master cancel each other any more, while pushes to other branches still do?
+
+## Step 10: Presenting the work
+
+**Write for the reader who wasn't there.** The working docs (PROGRESS, DECISIONS, LEARNING_NOTES) are a lab notebook. A README is a front page: a recruiter reads its top for a minute, an engineer reads further for ten. So it reads from the pitch down: what it is, what it does, why it's built that way, the proof, how to run it, then links into the detail.
+
+**Evidence beats adjectives.** "Safe" means little; "refunds over ₹2,000 wait for a person, and 66 of 66 attacks were blocked" means something. Each number needs its context: when it was measured, on which models, and its caveats.
+
+**Check every claim before you publish it.** Drafting found three that weren't true as written: the example settings "just work" (they hold `change-me` placeholders), Valkey's certificate is verified (only the database's is), and Environment up takes "about 25 minutes" (it was never timed). pgvector is enabled but unused, so it's listed as version 2, not as a feature.
+
+**A version 2 list shows judgment.** Putting the open question (single agent or several) first says you know where the evidence runs out.
+
+### Test yourself
+1. Who reads the top of the README, who reads the bottom, and what does each need?
+2. Why label the evaluation numbers with the models and date instead of leaving them out or re-running?
+3. Find one claim in the README and say how you'd check it is still true.
+4. Why is the single-vs-multi-agent question first in the version 2 list?

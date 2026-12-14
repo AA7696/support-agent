@@ -10,8 +10,6 @@ code, whatever the model was told. Risky actions **pause for a human**. A **supe
 reviews every reply before it's sent. Staff watch it all live in a dashboard: an inbox, the
 approval queue, and a trace of every agent step with its cost.
 
-**▶ [2-minute demo video](#)** *(link to come)*
-
 Python · LangGraph · FastAPI · Postgres · Redis Streams · SQS · Next.js 16 · Terraform · AWS
 (ECS Fargate, RDS, ElastiCache, CloudFront) · GitHub Actions with OIDC
 

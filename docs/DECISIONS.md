@@ -916,3 +916,14 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
 - ~~O-7 Multi-tenancy~~: decided, see D-018.
 - ~~O-6 Dashboard~~: decided for the MVP, see D-041 (store page), D-042 (inbox and trace) and D-043 (approval queue, take over; the handed-over queue is the "Unclaimed" badge). AI-drafted replies and notifications are left for after the MVP.
 - ~~O-8 Dashboard token transport~~: decided, see D-042 (the staff JWT in an httpOnly cookie; the dashboard's server sends it on).
+
+## D-053 How the project is presented
+- **Status:** Accepted, 2026-12-14 (Step 10).
+- **Decision:**
+  - **The README is for readers who weren't there.** It reads from the pitch down: a pitch → what it does for customers and staff → safety by design → an architecture diagram (Mermaid, drawn by GitHub) → the evaluation → the deployment → running it locally → the layout → links into the working docs. Every number and quoted string in it was checked against the code: the ₹2,000 refund limit, the progress lines, 650 and 98 tests, 52 decisions.
+  - **Evaluation numbers:** the 8.3 results, labelled with the date and the models they were measured on (gpt-5-mini, judged by gpt-5, both retired since). Not re-run on gpt-5.4 (owner's choice: free, and honest about what they are).
+  - **pgvector** is described as enabled but unused, and a knowledge base is version 2 item 4.
+  - **Version 2** lives in `docs/VERSION_2.md`, in build order with effort and reasons. The open architecture question from D-046 comes first. The README links to it.
+  - **The demo video** is to be recorded locally (free, easy to retake). Until it exists, the README has no link to it.
+- **Why:** a recruiter gives the page a minute and an engineer ten. A claim that turns out wrong costs more than a modest one. Old numbers, clearly labelled, beat unlabelled ones.
+- **Alternatives:** re-running the full evaluation on today's models ($1–3); a docs site; a live demo URL (about $0.17 an hour while up); a "coming soon" video link.
