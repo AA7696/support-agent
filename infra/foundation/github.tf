@@ -39,9 +39,11 @@ data "aws_iam_policy_document" "github_trust" {
       variable = "${local.github}:aud"
       values   = ["sts.amazonaws.com"]
     }
-    # A job with `environment: deploy` gets the subject repo:OWNER/REPO:environment:deploy.
-    # Forks, other branches (blocked by the environment's branch rule) and other
-    # repositories never get this exact subject.
+    # A job with `environment: deploy` gets the subject
+    #   repo:OWNER@OWNER_ID/REPO@REPO_ID:environment:deploy
+    # (the ids were added by GitHub; the first run, with names only, was refused). Forks,
+    # other branches (blocked by the environment's branch rule) and other repositories
+    # never get this exact subject.
     condition {
       test     = "StringEquals"
       variable = "${local.github}:sub"

@@ -38,7 +38,17 @@ variable "images_to_keep" {
 }
 
 variable "github_repository" {
-  description = "The GitHub repository whose workflows may use the AWS roles (Step 9.4), as OWNER/REPO. Case matters."
+  description = <<-EOT
+    The GitHub repository whose workflows may use the AWS roles (Step 9.4), as GitHub
+    writes it in the OIDC subject: OWNER@OWNER_ID/REPO@REPO_ID. The numeric ids stay with
+    the account and the repository, so a repository later created under the same name
+    doesn't match. CloudTrail's AssumeRoleWithWebIdentity events show the exact text.
+  EOT
   type        = string
-  default     = "AA7696/support-agent"
+  default     = "AA7696@98119263/support-agent@1483889790"
+
+  validation {
+    condition     = can(regex("^[^@/]+@[0-9]+/[^@/]+@[0-9]+$", var.github_repository))
+    error_message = "github_repository must look like OWNER@OWNER_ID/REPO@REPO_ID."
+  }
 }
