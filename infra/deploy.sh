@@ -37,20 +37,26 @@ fi
 # Keep only the fields register-task-definition accepts; swap the tag at the end of each
 # image name.
 declare -A revision
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 for family in "${services[@]}" ops; do
-  revision[$family]=$(
-    aws ecs describe-task-definition --task-definition "support-agent-$family" \
-      --query taskDefinition --output json |
-      jq --arg tag "$tag" '
-        .containerDefinitions |= map(.image |= sub(":[^:/]+$"; ":" + $tag))
-        | {family, taskRoleArn, executionRoleArn, networkMode, containerDefinitions,
-           volumes, placementConstraints, requiresCompatibilities, cpu, memory,
-           runtimePlatform}
-        | with_entries(select(.value != null))' |
-      aws ecs register-task-definition --cli-input-json file:///dev/stdin \
-        --query taskDefinition.taskDefinitionArn --output text
-  )
-  echo "$family: ${revision[$family]##*/}"
+  aws ecs describe-task-definition --task-definition "support-agent-$family" \
+    --query taskDefinition --output json >"$work/current.json"
+  # The new definition goes through a file: the AWS CLI didn't read it from a pipe
+  # (file:///dev/stdin gave "Invalid JSON received" on GitHub's runners).
+  jq --arg tag "$tag" '
+    .containerDefinitions |= map(.image |= sub(":[^:/]+$"; ":" + $tag))
+    | {family, taskRoleArn, executionRoleArn, networkMode, containerDefinitions,
+       volumes, placementConstraints, requiresCompatibilities, cpu, memory,
+       runtimePlatform}
+    | with_entries(select(.value != null))' "$work/current.json" >"$work/new.json"
+  jq -e '.family and (.containerDefinitions | length > 0)' "$work/new.json" >/dev/null || {
+    echo "::error::Couldn't build the new task definition for $family"
+    exit 1
+  }
+  revision[$family]=$(aws ecs register-task-definition --cli-input-json "file://$work/new.json" \
+    --query taskDefinition.taskDefinitionArn --output text)
+  echo "$family: ${revision[$family]##*/} ($(jq -r '.containerDefinitions[0].image | sub(".*/"; "")' "$work/new.json"))"
 done
 
 # --- 3. Migrations, with the new image --------------------------------------------------------
