@@ -183,7 +183,9 @@ jobs:
   deploy:
     name: Deploy (if an environment is up)
     needs: images
-    if: needs.images.result == 'success'
+    # !failure() && !cancelled(): without a status check GitHub adds success(), which looks
+    # at every job upstream, so a skipped eval job would skip this one too.
+    if: ${{ !failure() && !cancelled() && needs.images.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: deploy
