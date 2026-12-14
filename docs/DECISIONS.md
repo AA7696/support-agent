@@ -871,6 +871,40 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - CloudFront: always-free 1 TB and 10 million requests a month
   - **with D-049's data services, about $0.17 an hour**
 
+## D-052 Releasing from GitHub Actions with OIDC
+- **Status:** Accepted, 2026-12-14 (Step 9.4). Written and validated; not applied yet.
+- **Decision:**
+  - **No stored AWS keys.** `infra/foundation` holds GitHub's OIDC provider and two roles. Each trusts only the subject `repo:AA7696/support-agent:environment:<name>`, so only a job running in that GitHub environment can take it. Both environments are limited to `master` in the repository's settings.
+    - `support-agent-github-deploy` (environment `deploy`): push to the three ECR repositories, copy and register task definitions, run tasks and update services in the `support-agent` cluster, pass only the app's own roles to ECS, read the tasks' logs. It can't create or delete infrastructure.
+    - `support-agent-github-infra` (environment `infra`): `AdministratorAccess`, sessions up to 2 hours. `infra/app` creates IAM roles, networks, databases and CloudFront, so an exact list would be long and break with each new resource. What protects it is who can take the role.
+    - `bootstrap` and `foundation` stay applied from the owner's laptop. They hold the roles, so a workflow can't widen its own permissions.
+  - **Every push to master** (CI): the three checks, then **Images** (`infra/push-images.sh`, tag = 7-character commit hash, skipped if already in ECR), then **Deploy** (`infra/deploy.sh`):
+    1. Stop if no cluster is up.
+    2. Register a new revision of each task definition with the new image tag.
+    3. `alembic upgrade head` as a one-off task with the new image.
+    4. `update-service` for the four apps.
+    5. Wait until each primary deployment is the new revision and `COMPLETED`. If the circuit breaker put the old revision back, the job fails.
+    - On master, a newer push no longer cancels a running workflow. Deploys and both buttons share the concurrency group `aws`, so only one AWS change runs at a time.
+  - **Migrations only add.** The old code serves during the migration and after a rollback. A removal waits for a later release.
+  - **Terraform ignores each service's `task_definition`** (as well as `desired_count`). Once a service exists, the deploy workflow decides what it runs. `image_tag` only chooses what a new environment starts with.
+  - **Environment up** (button): check the settings and that the images exist, `terraform apply`, the OpenAI key and staff password into SSM, restart the api and worker, migrations, `store-reset` (a new environment, or when asked), the staff login, wait until all four services are stable, then print the site URL.
+  - **Environment down** (button, type `destroy`): `terraform destroy`.
+  - **The staff login without a prompt:** a new parameter `/support-agent/STAFF_PASSWORD` (a placeholder in Terraform, the value from a GitHub secret), and a one-off task definition `support-agent-ops` that is the backend image plus that secret. `support-create-user` gains `--password-env NAME` and `--if-missing`. The password never appears in a command line, the console or CloudTrail, and no running service holds it.
+  - `infra/run-task.sh` reads the network from the running worker service instead of from Terraform's outputs, so the deploy role, which can't read the state, can use it.
+- **Why:**
+  - A stored key works forever, from anywhere, for whoever copies it. An OIDC credential works for an hour, and only for this repository's master in a named environment.
+  - Two roles keep the frequent, automatic path small. A mistake or a compromised action in a push run can't delete the database.
+  - Migrations run before any new code takes traffic. The circuit breaker plus a check of the primary deployment turns a silent rollback into a red run.
+  - Because the environment is destroyed between sessions (D-051), "deploy if up" plus the buttons gives automatic releases without paying for an idle environment.
+- **Alternatives:**
+  - an IAM user's access key in GitHub secrets (simplest; a permanent credential)
+  - one admin role for everything (simpler; every push holds full power)
+  - deploying with `terraform apply -var image_tag=…` (one source of truth, but every push would need the admin role)
+  - a required reviewer on `infra` (a second click; useful with more than one maintainer)
+  - CodePipeline/CodeBuild (all inside AWS, a second CI system)
+  - running migrations at api start (races between tasks; a failed migration crash-loops the api)
+- **Replaces:** the ticket's "safe teardown with final snapshots": D-049's no-final-snapshot rule stands while the data is test data.
+
 ---
 
 ## Open questions

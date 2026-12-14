@@ -238,13 +238,55 @@ Then, in order:
 **Destroy** when finished: `terraform destroy`. It takes 10-15 minutes, because CloudFront
 has to be disabled before it can be deleted.
 
+## Releasing from GitHub (Step 9.4)
+
+GitHub Actions does the releasing, with no AWS keys stored anywhere (D-052). Each run
+gets credentials from an OIDC role that expire within the hour.
+
+| Workflow | When | Role (GitHub environment) | What it does |
+|---|---|---|---|
+| CI, jobs **Images** and **Deploy** | every push to `master`, after the checks pass | `deploy` | pushes the images (tag = commit); if an environment is up, runs the migrations with the new image, rolls the services over, and fails if ECS rolls back |
+| **Environment up** | button in the Actions tab | `infra` | `apply`, the OpenAI key and staff password into SSM, restart, migrations, store seed data (new environment only), staff login |
+| **Environment down** | button; type `destroy` | `infra` | `destroy` |
+
+**Once, to set it up:**
+
+1. Create the OIDC provider and the two roles (on your laptop):
+   ```
+   cd infra/foundation
+   terraform plan      # 1 provider, 2 roles, their policies
+   terraform apply
+   terraform output    # github_deploy_role_arn and github_infra_role_arn
+   ```
+2. On GitHub, under **Settings → Environments**, create two environments, `deploy` and `infra`.
+   For each:
+   - **Deployment branches and tags:** Selected branches → add `master`.
+   - **Environment variable** `AWS_ROLE_ARN`: the matching output from step 1.
+3. In `infra` also add the variable `STAFF_EMAIL` (for example `me@demo-store.example.com`)
+   and the secret `STAFF_PASSWORD` (at least 12 characters).
+4. Under **Settings → Secrets and variables → Actions**, add the repository secret
+   `OPENAI_API_KEY`. The eval job and Environment up both use it.
+
+**Releasing:** push to `master`. With no environment up, the Deploy job says so and stops,
+and the images wait in ECR for the next Environment up.
+
+**Migrations must only add** (a table, a column, an index). The old code keeps serving
+while they run, and keeps serving if the new tasks are rolled back. To remove something,
+first release code that no longer uses it, then remove it in a later release.
+
+The deploy job registers task definition revisions that Terraform doesn't know about.
+Terraform ignores which revision a service runs, so `plan` stays "No changes.". Its
+`image_tag` only chooses the images that a freshly created environment starts with.
+
 ## Rules
 
 - **Security group rule descriptions** may use only letters, digits, spaces and
   `._-:/()#,@[]+=&;{}!$*`. No apostrophes: `plan` doesn't check this, `apply` fails.
 
-- **Who runs what:** anyone may run `fmt`, `validate` and `plan`. Only the owner runs
-  `apply` and `destroy`. Step 9.4 moves these to CI, using OIDC rather than stored keys.
+- **Who runs what:** anyone may run `fmt`, `validate` and `plan`. `apply` and `destroy` of
+  `infra/app` run from the Environment up and down workflows, which only the owner can
+  start. `bootstrap` and `foundation` are applied by the owner from the laptop: they hold
+  the roles the workflows use, so a workflow must not be able to change them.
 - **Never commit** `*.tfstate`, `.terraform/` or `terraform.tfvars`; `.gitignore` excludes them.
   Do commit `.terraform.lock.hcl`: it pins the exact provider build, with hashes for
   Windows, Linux and Mac.

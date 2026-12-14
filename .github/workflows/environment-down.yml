@@ -1,0 +1,59 @@
+# "Environment down" (Step 9.4, D-052): terraform destroy of infra/app, from the Actions
+# tab. The bill stops; the databases' data is gone (no final snapshot, D-049). What stays:
+# the state bucket, the budget, the ECR images and the GitHub roles (foundation).
+#
+# Runs in the GitHub environment "infra" (master only). Type "destroy" to confirm.
+
+name: Environment down
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "destroy" to delete the environment and its data'
+        required: true
+
+concurrency:
+  group: aws
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  down:
+    name: Destroy
+    if: inputs.confirm == 'destroy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: infra
+    env:
+      AWS_REGION: ap-southeast-2
+      TF_IN_AUTOMATION: "1"
+    defaults:
+      run:
+        working-directory: infra/app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-duration-seconds: 7200
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.2
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=support-agent-tfstate-$(aws sts get-caller-identity --query Account --output text)"
+
+      # image_tag is required by the configuration but changes nothing when destroying.
+      - name: terraform destroy
+        run: terraform destroy -auto-approve -input=false -var "image_tag=$(git rev-parse --short=7 HEAD)"
+
+      - name: Summary
+        run: echo "### Environment is down. Nothing in infra/app is left running or billing." >> "$GITHUB_STEP_SUMMARY"

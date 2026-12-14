@@ -1,4 +1,4 @@
-# CI (Step 8.3, D-046). Three jobs:
+# CI (Step 8.3, D-046) and CD (Step 9.4, D-052). Three check jobs:
 #   - backend and store-api: lint, types and the offline tests, on every push and pull
 #     request. Free; needs the docker compose services, nothing secret.
 #   - eval: the CI subset of the evaluation (every attack + the 12 cases tagged ci, no
@@ -8,6 +8,12 @@
 # Make the three jobs required checks (branch protection) so a red one blocks the merge.
 # A skipped eval job counts as passed, so pull requests that don't touch the agents aren't
 # held up.
+#
+# Then, only for pushes to master and only when every check passed (D-052):
+#   - images: build the three images and push them to ECR, tagged with the commit.
+#   - deploy: if an environment is up, migrate and roll the services over to the new
+#     images (infra/deploy.sh); if none is, stop there. Both run in the GitHub environment
+#     "deploy" and get short-lived AWS credentials through OIDC: no AWS keys are stored.
 
 name: CI
 
@@ -19,7 +25,9 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push cancels the older run, except on master: cancelling there could stop a
+  # deploy halfway through a migration.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 permissions:
   contents: read
@@ -147,3 +155,50 @@ jobs:
             backend/evals/results/*.json
             store-api.log
           if-no-files-found: ignore
+
+  images:
+    name: Images to ECR
+    needs: [backend, store-api, eval]
+    # !failure(): a skipped eval job counts as passed, a failed one stops the release.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: deploy
+    permissions:
+      contents: read
+      id-token: write # lets the job ask GitHub for the OIDC token AWS checks
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "tag=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+      - name: Build and push (skips images already in ECR)
+        run: bash infra/push-images.sh
+
+  deploy:
+    name: Deploy (if an environment is up)
+    needs: images
+    if: needs.images.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: deploy
+    # One AWS change at a time, across this and the Environment up/down workflows.
+    concurrency:
+      group: aws
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+      - name: Migrate, roll over, watch for a rollback
+        run: bash infra/deploy.sh ${{ needs.images.outputs.tag }}

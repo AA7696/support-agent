@@ -15,7 +15,7 @@ if ! git diff --quiet HEAD -- backend store_api web; then
   exit 1
 fi
 
-TAG=$(git rev-parse --short HEAD)
+TAG=$(git rev-parse --short=7 HEAD) # the workflows compute it the same way
 REGION=${AWS_REGION:-ap-southeast-2}
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 REGISTRY="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
@@ -28,6 +28,13 @@ for pair in backend:backend store-api:store_api web:web; do
   dir=${pair#*:}
   image="$REGISTRY/support-agent/$name:$TAG"
   echo "== $image"
+  # Tags can't be overwritten, so an image that's already there is already right
+  # (a re-run of the workflow, or a push from the laptop first).
+  if aws ecr describe-images --region "$REGION" --repository-name "support-agent/$name" \
+    --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+    echo "already in ECR: skipped"
+    continue
+  fi
   docker build --platform linux/amd64 -t "$image" "$dir"
   docker push "$image"
 done

@@ -62,3 +62,17 @@ resource "aws_ssm_parameter" "openai_api_key" {
     ignore_changes = [value]
   }
 }
+
+# The first staff login's password (Step 9.4, D-052). Like the OpenAI key, Terraform only
+# makes the parameter; the "Environment up" workflow fills it from a GitHub secret, and the
+# one-off ops task reads it to create the user.
+resource "aws_ssm_parameter" "staff_password" {
+  name  = "/${var.name}/STAFF_PASSWORD"
+  type  = "SecureString"
+  tier  = "Standard"
+  value = "set-me"
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}

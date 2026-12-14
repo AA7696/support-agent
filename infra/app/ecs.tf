@@ -17,7 +17,10 @@ locals {
   api_url   = "http://api.${var.name}.local:8002"
   store_url = "http://store.${var.name}.local:8001"
 
-  ssm = { for name, p in merge(aws_ssm_parameter.secret, { OPENAI_API_KEY = aws_ssm_parameter.openai_api_key }) : name => p.arn }
+  ssm = { for name, p in merge(aws_ssm_parameter.secret, {
+    OPENAI_API_KEY = aws_ssm_parameter.openai_api_key
+    STAFF_PASSWORD = aws_ssm_parameter.staff_password
+  }) : name => p.arn }
 
   # Settings for the api, the worker and one-off backend tasks.
   backend_env = {
@@ -99,7 +102,7 @@ resource "aws_ecs_cluster" "main" {
 }
 
 resource "aws_cloudwatch_log_group" "app" {
-  for_each = local.apps
+  for_each = merge(local.apps, { ops = null })
 
   name              = "/${var.name}/${each.key}"
   retention_in_days = 7
@@ -309,10 +312,51 @@ resource "aws_ecs_service" "app" {
     }
   }
 
-  # The worker's count belongs to autoscaling once it runs.
+  # The worker's count belongs to autoscaling once it runs. Which task definition runs
+  # belongs to the deploy workflow once the service exists (D-052): it registers a new
+  # revision with the pushed image and rolls the service over. Terraform's image_tag only
+  # chooses the images a freshly created service starts with.
   lifecycle {
-    ignore_changes = [desired_count]
+    ignore_changes = [desired_count, task_definition]
   }
 
   depends_on = [aws_lb_listener.http, aws_iam_role_policy.execution_secrets]
+}
+
+# --- One-off admin jobs (Step 9.4, D-052) ------------------------------------------------
+# The backend image with the staff password added, for creating a user without a prompt:
+#   bash infra/run-task.sh ops support-create-user ... --password-env STAFF_PASSWORD
+# No service runs it, so the api and worker never hold the password.
+
+resource "aws_ecs_task_definition" "ops" {
+  family                   = "${var.name}-ops"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = 256
+  memory                   = 512
+  execution_role_arn       = aws_iam_role.execution.arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "X86_64"
+  }
+
+  container_definitions = jsonencode([{
+    name        = "ops"
+    image       = local.image.backend
+    essential   = true
+    command     = ["support-create-user", "--help"] # always given by run-task.sh
+    environment = [for k, v in local.backend_env : { name = k, value = v }]
+    secrets = [
+      for s in concat(local.backend_secrets, ["STAFF_PASSWORD"]) : { name = s, valueFrom = local.ssm[s] }
+    ]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = aws_cloudwatch_log_group.app["ops"].name
+        awslogs-region        = var.region
+        awslogs-stream-prefix = "ecs"
+      }
+    }
+  }])
 }

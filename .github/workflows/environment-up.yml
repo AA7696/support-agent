@@ -1,0 +1,138 @@
+# "Environment up" (Step 9.4, D-052): create the whole AWS environment and make it usable,
+# from the Actions tab. What the owner did by hand in Step 9.3b:
+#   terraform apply -> OpenAI key and staff password into SSM -> restart api and worker ->
+#   migrations -> store seed data (only for a new environment) -> the staff login.
+#
+# It costs about $0.17 an hour from here until "Environment down" (D-051).
+#
+# Runs in the GitHub environment "infra" (master only), whose OIDC role may change anything
+# in the account. Needs, in that environment:
+#   variable AWS_ROLE_ARN     terraform -chdir=infra/foundation output github_infra_role_arn
+#   variable STAFF_EMAIL      the staff login to create, e.g. me@demo-store.example.com
+#   secret   STAFF_PASSWORD   at least 12 characters
+# and the repository secret OPENAI_API_KEY.
+
+name: Environment up
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Images to start from (a commit hash in ECR). Empty: this commit's."
+        required: false
+        default: ""
+      reset_store:
+        description: "Reset the store's data even if the environment already exists (wipes its orders)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: aws
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  up:
+    name: Apply and set up
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: infra
+    env:
+      AWS_REGION: ap-southeast-2
+      TF_IN_AUTOMATION: "1"
+    defaults:
+      run:
+        working-directory: infra/app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The settings are there
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          STAFF_PASSWORD: ${{ secrets.STAFF_PASSWORD }}
+          STAFF_EMAIL: ${{ vars.STAFF_EMAIL }}
+        run: |
+          ok=1
+          [ -n "$OPENAI_API_KEY" ] || { echo "::error::Add the repository secret OPENAI_API_KEY."; ok=0; }
+          [ ${#STAFF_PASSWORD} -ge 12 ] || { echo "::error::Add the infra environment secret STAFF_PASSWORD (at least 12 characters)."; ok=0; }
+          [ -n "$STAFF_EMAIL" ] || { echo "::error::Add the infra environment variable STAFF_EMAIL."; ok=0; }
+          [ $ok = 1 ]
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-duration-seconds: 7200
+
+      - name: Which images
+        env:
+          REQUESTED: ${{ inputs.image_tag }} # through env, never pasted into the script
+        run: |
+          tag=${REQUESTED:-$(git rev-parse --short=7 HEAD)}
+          [[ $tag =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::image_tag must be a commit hash"; exit 1; }
+          for repo in backend store-api web; do
+            aws ecr describe-images --repository-name "support-agent/$repo" --image-ids imageTag="$tag" >/dev/null \
+              || { echo "::error::No support-agent/$repo:$tag in ECR. Wait for CI's Images job for that commit, or give another image_tag."; exit 1; }
+          done
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "Images: $tag"
+
+      - name: Is this a new environment?
+        run: |
+          active=$(aws ecs describe-clusters --clusters support-agent --query "length(clusters[?status=='ACTIVE'])" --output text)
+          if [ "$active" = "1" ]; then echo "NEW=0" >> "$GITHUB_ENV"; else echo "NEW=1" >> "$GITHUB_ENV"; fi
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.2
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=support-agent-tfstate-$(aws sts get-caller-identity --query Account --output text)"
+
+      - name: terraform apply
+        run: terraform apply -auto-approve -input=false -var "image_tag=$TAG"
+
+      - name: Secrets into SSM
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          STAFF_PASSWORD: ${{ secrets.STAFF_PASSWORD }}
+        run: |
+          aws ssm put-parameter --name /support-agent/OPENAI_API_KEY --type SecureString --overwrite --value "$OPENAI_API_KEY" --query Version
+          aws ssm put-parameter --name /support-agent/STAFF_PASSWORD --type SecureString --overwrite --value "$STAFF_PASSWORD" --query Version
+
+      - name: Restart the api and worker (they read the key at start)
+        run: |
+          for s in api worker; do
+            aws ecs update-service --cluster support-agent --service "$s" --force-new-deployment --query service.serviceName --output text
+          done
+
+      - name: Migrations
+        run: bash ../run-task.sh api alembic upgrade head
+
+      - name: Store seed data (a new environment, or when asked; it wipes the store's orders)
+        if: env.NEW == '1' || inputs.reset_store
+        run: bash ../run-task.sh store-api store-reset
+
+      - name: Staff login
+        env:
+          STAFF_EMAIL: ${{ vars.STAFF_EMAIL }}
+        run: bash ../run-task.sh ops support-create-user --email "$STAFF_EMAIL" --name Admin --role admin --password-env STAFF_PASSWORD --if-missing
+
+      - name: Wait until all four services are stable
+        run: aws ecs wait services-stable --cluster support-agent --services web api worker store-api
+
+      - name: Summary
+        run: |
+          url=$(terraform output -raw site_url)
+          {
+            echo "### Environment is up"
+            echo "- Site: $url/store"
+            echo "- Staff login: $url/login"
+            echo "- Images: \`$TAG\`"
+            echo "- About \$0.17 an hour until you run **Environment down**."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$url"

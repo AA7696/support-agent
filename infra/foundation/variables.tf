@@ -36,3 +36,9 @@ variable "images_to_keep" {
   type        = number
   default     = 10
 }
+
+variable "github_repository" {
+  description = "The GitHub repository whose workflows may use the AWS roles (Step 9.4), as OWNER/REPO. Case matters."
+  type        = string
+  default     = "AA7696/support-agent"
+}

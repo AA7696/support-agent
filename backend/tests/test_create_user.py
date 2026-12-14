@@ -108,6 +108,60 @@ async def test_command_refuses_passwords_that_differ(
         await cli.run(cli.parse_args(ARGS), two_tenants.sessions)
 
 
+async def test_command_reads_the_password_from_an_environment_variable(
+    two_tenants: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unattended (Step 9.4): no prompt; the variable ECS fills from SSM."""
+    monkeypatch.setattr("getpass.getpass", fake_getpass())  # any prompt would fail
+    monkeypatch.setenv("STAFF_PASSWORD", PASSWORD)
+    args = cli.parse_args([*ARGS, "--password-env", "STAFF_PASSWORD"])
+    assert (await cli.run(args, two_tenants.sessions)).startswith("Created admin")
+
+
+async def test_command_refuses_an_empty_password_variable(
+    two_tenants: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STAFF_PASSWORD", raising=False)
+    args = cli.parse_args([*ARGS, "--password-env", "STAFF_PASSWORD"])
+    with pytest.raises(UserError, match="STAFF_PASSWORD is empty or not set"):
+        await cli.run(args, two_tenants.sessions)
+
+
+async def test_if_missing_leaves_an_existing_user_alone(
+    two_tenants: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running "Environment up" twice mustn't fail, or change the existing password."""
+    monkeypatch.setattr("getpass.getpass", fake_getpass())  # not even asked
+    args = cli.parse_args(
+        ["--email", "Agent@shop-a.example.com", "--name", "X", "--role", "admin", "--if-missing"]
+    )
+    message = await cli.run(args, two_tenants.sessions)
+    assert message == "agent@shop-a.example.com already exists; nothing changed"
+    async with all_tenants_session(factory=two_tenants.sessions) as s:
+        agent = await s.scalar(select(User).where(User.email == "agent@shop-a.example.com"))
+    assert agent is not None and agent.role != UserRole.ADMIN
+
+
+async def test_without_if_missing_an_existing_user_is_an_error(
+    two_tenants: TwoTenants, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STAFF_PASSWORD", PASSWORD)
+    args = cli.parse_args(
+        [
+            "--email",
+            "agent@shop-a.example.com",
+            "--name",
+            "X",
+            "--role",
+            "admin",
+            "--password-env",
+            "STAFF_PASSWORD",
+        ]
+    )
+    with pytest.raises(UserError, match="already exists"):
+        await cli.run(args, two_tenants.sessions)
+
+
 def test_command_rejects_an_unknown_role() -> None:
     with pytest.raises(SystemExit):
         cli.parse_args(["--email", "a@b.c", "--name", "A", "--role", "superuser"])
