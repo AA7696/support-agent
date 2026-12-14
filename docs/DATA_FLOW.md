@@ -504,7 +504,25 @@ flowchart LR
     owner -->|"infra/push-images.sh (tag = commit)"| ecr
     owner -->|"terraform apply / destroy, on demand"| appstack["infra/app"]
     appstack -->|state| bucket
-    ci["GitHub Actions (9.4, OIDC)"] -.->|"push images"| ecr
+    found -->|creates| oidc["GitHub OIDC provider<br/>roles support-agent-github-deploy · -infra"]
+```
+
+Releasing from GitHub (Step 9.4, D-052). Seen working on 2026-12-14: a push deployed to a running environment, and the two buttons created and destroyed one. No AWS keys are stored; each job trades GitHub's signed token for credentials that expire within the hour.
+
+```mermaid
+flowchart LR
+    push["push to master"] --> checks["CI checks<br/>backend · store-api · eval gate (when the agents change)"]
+    checks -->|"all passed"| images["job Images<br/>environment deploy"]
+    images -->|"OIDC token: repo:…@ids:environment:deploy"| sts["AWS STS<br/>trust policy checks the subject"]
+    sts -->|"credentials for 1 hour"| images
+    images -->|"push, tag = commit"| ecr["ECR"]
+    images --> deploy["job Deploy<br/>infra/deploy.sh"]
+    deploy -->|"no cluster: stop"| done["images wait in ECR"]
+    deploy -->|"1. new task definition revisions"| ecs["ECS cluster"]
+    deploy -->|"2. alembic upgrade head, one-off task"| ecs
+    deploy -->|"3. update services, wait for COMPLETED<br/>(rollback → red run)"| ecs
+    up["button Environment up<br/>environment infra"] -->|"terraform apply · secrets to SSM · migrations ·<br/>store-reset · staff login (ops task)"| app["infra/app"]
+    down["button Environment down"] -->|"terraform destroy"| app
 ```
 
 The app stack (Steps 9.2 and 9.3b, D-049, D-051). Created and destroyed on demand: it ran the whole system on 2026-12-14 and was destroyed after the checks, so it doesn't exist between test sessions. Every arrow below was seen working that day:
@@ -601,4 +619,4 @@ flowchart LR
 | 9.2 | §12 gains the app stack: a VPC with public subnets (containers, 9.3) and private ones (RDS Postgres, Valkey) with no NAT, security groups that let only the app reach the data services, the SQS queue and dead-letter queue, and the secrets in SSM. Applied, checked (TLS to both data services from inside the VPC, the dead-letter queue after 3 receives) and destroyed by the owner on 2026-12-13; it exists only during test sessions, and the container arrows stay dashed until 9.3. Nothing in the running system's flow changed. |
 | 9.3a | The four apps now have container images (`backend` for the api and the worker, `store-api`, `web`), run locally by `docker-compose.apps.yml` against the same local services, by service name. `infra/push-images.sh` pushes them to ECR, tagged with the commit. Nothing in the running system's flow changed. |
 | 9.3b | The apps run on ECS Fargate: browser → CloudFront (HTTPS) → load balancer (only CloudFront, with a secret header) → web; web → api and store-api by Cloud Map names; the worker on the queue, scaled by its depth; secrets from SSM, images from ECR. §12's app-stack diagram is redrawn with every arrow solid: applied, checked and destroyed by the owner on 2026-12-14. The flow between the apps is the same as locally. |
-
+| 9.4 | Releases come from GitHub Actions through OIDC (D-052): every push to master runs the checks, pushes images and, if an environment is up, migrates first and then rolls the four services over; the Environment up and down buttons create the whole environment (seed data and the staff login included) and destroy it. §12 gains the release diagram and the OIDC provider and roles. The flow between the apps is unchanged. |

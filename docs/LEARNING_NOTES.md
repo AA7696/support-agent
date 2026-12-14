@@ -1317,3 +1317,33 @@ Each is one Terraform resource. The price is per hour of existence, not per use:
 5. Why run migrations as a one-off task instead of when the api starts?
 6. The worker is scaled in while a run is half done. What happens to that run?
 7. `plan` passed, but `apply` failed on one resource. What state is AWS in, and what do you do next?
+
+## Step 9.4: Releasing from GitHub with OIDC
+
+**OIDC instead of a stored key.** For each job, GitHub signs a short token that names the repository and the GitHub environment the job runs in. AWS checks the signature and the role's trust policy, then hands out credentials that last an hour. There's nothing stored that could leak, and nothing to rotate.
+
+**The trust policy is the lock.** It matches the token's subject exactly: `repo:AA7696@98119263/support-agent@1483889790:environment:deploy`. The numeric ids mean that a repository created later under the same name doesn't match. The environment's branch rule means only master gets that environment at all.
+
+**Two roles, sized to the job.** Every push uses `deploy`, which can push images and roll services but can't create or delete anything. Only the hand-pressed buttons use `infra`, the admin role. The roles live in `foundation`, which only the laptop applies, so a workflow can't give itself more power.
+
+**A safe release has an order:** build the images → migrate with the new image → roll the services over → watch. The old code serves during the migration, so migrations only add. ECS starts the new tasks before stopping the old ones. If the new ones never become healthy, the circuit breaker puts the old version back, and the script turns the run red.
+
+**Who owns what.** Terraform owns the infrastructure; the deploy job owns which task definition revision runs. `ignore_changes = [task_definition]` stops the two from fighting.
+
+### What the live run taught (2026-12-14)
+
+- **Read the refusal, don't guess.** "Not authorized to perform sts:AssumeRoleWithWebIdentity" doesn't say why. CloudTrail's event showed the exact subject GitHub sent, with ids we hadn't expected.
+- **A clean checkout finds what a laptop hides.** `web/public` was an empty folder. Git doesn't store empty folders, so CI's checkout had none and the image's `COPY` failed.
+- **`if:` in GitHub Actions has a hidden default.** Without a status function, GitHub adds `success()`, which looks at every upstream job. One skipped job upstream skipped Deploy. `!failure() && !cancelled()` says what was meant.
+- **Prefer a file to a pipe.** The AWS CLI on the runner read nothing usable from `file:///dev/stdin`. A temporary file worked. A check before the call (`jq -e`) gives a clear error instead of a puzzling one.
+- **Each failure stopped before changing anything:** the login, the build and the first registration. Order matters: the risky changes come last, after the checks.
+- **Not yet seen:** a real rollback. It's configured (the circuit breaker, plus the script's check), but "configured" isn't "tested".
+
+### Test yourself
+1. What does AWS check before it hands credentials to a GitHub job, and why is that safer than an access key in GitHub secrets?
+2. Why does the trust policy name a GitHub *environment* rather than a branch, and what keeps other branches out of that environment?
+3. Why do the push path and the buttons use different roles? What could each one do if it were misused?
+4. Why must migrations only add things in this setup? How would you rename a column safely?
+5. ECS rolls a service back after a bad deploy. Why would the run still have been green without the check in `deploy.sh`?
+6. What does `ignore_changes = [task_definition]` prevent, and what does `image_tag` still control?
+7. Why don't pushes to master cancel each other any more, while pushes to other branches still do?
