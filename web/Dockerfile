@@ -14,7 +14,9 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build
+# public/ is empty for now, and git doesn't keep empty folders: a fresh checkout (CI) has
+# none, and the COPY below would fail.
+RUN mkdir -p public && npm run build
 
 FROM node:22-slim
 WORKDIR /app
