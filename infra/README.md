@@ -278,6 +278,19 @@ The deploy job registers task definition revisions that Terraform doesn't know a
 Terraform ignores which revision a service runs, so `plan` stays "No changes.". Its
 `image_tag` only chooses the images that a freshly created environment starts with.
 
+**"Not authorized to perform sts:AssumeRoleWithWebIdentity"** means AWS refused GitHub's
+token. CloudTrail records the subject GitHub actually sent, so compare it with the
+trust policy (`github_repository` in `foundation`). Events can take up to 15 minutes to appear:
+
+```
+aws cloudtrail lookup-events \
+  --lookup-attributes AttributeKey=EventName,AttributeValue=AssumeRoleWithWebIdentity \
+  --max-results 2 --query "Events[].CloudTrailEvent" --output text \
+  | grep -o '"userName":"[^"]*"\|"errorCode":"[^"]*"'
+```
+
+GitHub writes the subject as `repo:OWNER@OWNER_ID/REPO@REPO_ID:environment:NAME`.
+
 ## Rules
 
 - **Security group rule descriptions** may use only letters, digits, spaces and
