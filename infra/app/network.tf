@@ -203,7 +203,7 @@ resource "aws_security_group" "api_in" {
 
 resource "aws_vpc_security_group_ingress_rule" "api_from_web" {
   security_group_id            = aws_security_group.api_in.id
-  description                  = "From the web's server"
+  description                  = "From the web server"
   ip_protocol                  = "tcp"
   from_port                    = 8002
   to_port                      = 8002

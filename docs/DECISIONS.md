@@ -818,7 +818,7 @@ Status: **Accepted** (decided) · **Proposed** (recommended, waiting for confirm
   - `ADD --chmod=644` into a new folder gave the folder the same mode, without the execute bit, so nobody could enter it. The bundle now goes straight into `/etc/ssl`.
 
 ## D-051 The apps on ECS Fargate, behind CloudFront
-- **Status:** Accepted, 2026-12-13 (Step 9.3b). Written and validated; not applied yet.
+- **Status:** Accepted, 2026-12-13 (Step 9.3b). Applied, checked live and destroyed by the owner on 2026-12-14: 90 resources; migrations (pgvector included) and the store reset as one-off tasks; a staff user through ECS Exec; store page, streaming chat, staff login and the live inbox through CloudFront; the ALB timed out when called directly; `plan` "No changes." after the setup; 90 destroyed. The first apply stopped on one security group rule whose description had an apostrophe, which AWS refuses there and `plan` can't check; fixed and re-applied (1 added).
 - **Decision:**
   - **ECS:** one cluster (Container Insights off) and one service per app, each 1 task, x86_64.
     - web, api and store-api: 0.25 vCPU / 0.5 GB

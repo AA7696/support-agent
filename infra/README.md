@@ -180,8 +180,10 @@ The app stack also runs the four apps on ECS Fargate:
 
 **It costs about $0.17 an hour while it exists** (D-051). Destroy it after each session.
 
-**Once, on your laptop:** install AWS's Session Manager plugin for Windows (an `.msi` from
-AWS's "Install the Session Manager plugin for the AWS CLI" page). ECS Exec needs it.
+**Once, on your laptop:** install AWS's Session Manager plugin for Windows
+(`SessionManagerPluginSetup.exe` from AWS's "Install the Session Manager plugin for the AWS
+CLI" page), then open a new terminal; `session-manager-plugin` should say it's installed.
+ECS Exec needs it.
 
 **Each session:**
 
@@ -205,8 +207,10 @@ Then, in order:
    bash ../run-task.sh api alembic upgrade head     # tables, pgvector, the demo-store tenant
    bash ../run-task.sh store-api store-reset        # the store's database and its seed data
    ```
-3. **Your staff login,** from a shell inside the running api. Use **PowerShell**, which
-   handles the interactive password prompt:
+3. **Your staff login,** from a shell inside the running api. Use **PowerShell** (not Git
+   Bash: these lines are PowerShell syntax), which handles the interactive password prompt.
+   Wait until `aws ecs describe-services --cluster support-agent --services api --query "services[0].deployments[].rolloutState"`
+   shows a single `COMPLETED`. The password must be at least 12 characters:
    ```
    $env:AWS_PROFILE = "support-agent"
    $task = aws ecs list-tasks --cluster support-agent --service-name api --query "taskArns[0]" --output text
@@ -235,6 +239,9 @@ Then, in order:
 has to be disabled before it can be deleted.
 
 ## Rules
+
+- **Security group rule descriptions** may use only letters, digits, spaces and
+  `._-:/()#,@[]+=&;{}!$*`. No apostrophes: `plan` doesn't check this, `apply` fails.
 
 - **Who runs what:** anyone may run `fmt`, `validate` and `plan`. Only the owner runs
   `apply` and `destroy`. Step 9.4 moves these to CI, using OIDC rather than stored keys.

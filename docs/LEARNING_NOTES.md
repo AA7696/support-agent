@@ -1280,3 +1280,40 @@ Each is one Terraform resource. The price is per hour of existence, not per use:
 4. Why tag images with the commit hash instead of `latest`?
 5. `npm ci` failed in the image but `npm install` worked on the laptop. What does `npm ci` check that `npm install` doesn't?
 6. Why does the Python image contain Amazon's RDS certificates?
+
+## Step 9.3b: ECS Fargate, a load balancer and CloudFront
+
+**ECS in three words: cluster, task definition, service.**
+- A **task definition** is the recipe: which image, how much CPU and memory, the environment, which secrets to fetch, where logs go.
+- A **service** keeps N copies of that recipe running, replaces any that die, and rolls out a new version. The circuit breaker rolls back a version that never gets healthy.
+- **Fargate** means AWS runs the machines; you only say how big each task is.
+
+**Two roles per task.** The *execution role* is what ECS itself uses to start the task: pull the image, read the SSM secrets, write logs. The *task role* is what your code may do once running: the api and worker may use the queue; nothing else may.
+
+**Only one door.** Browsers reach CloudFront (HTTPS, free certificate). CloudFront reaches the load balancer. The load balancer reaches web. Everything else has no public entry:
+- the load balancer's security group lets in only CloudFront's address list;
+- its listener answers 403 unless the request carries a secret header that only our CloudFront distribution sends;
+- api and store-api have no load balancer at all; web finds them by private names (Cloud Map DNS).
+
+**Streaming through proxies.** SSE breaks if anything buffers or times out an idle connection: CloudFront doesn't cache or compress, its origin timeout is 60 s, the load balancer's idle timeout is 120 s, and the api sends a ping every 15 s so neither ever sees a quiet minute.
+
+**One-off jobs use the same task definition** with a different command: migrations and the store reset run with exactly the deployed image and secrets, then stop. ECS Exec opens a shell in a running task for things that ask questions, like `support-create-user`'s password prompt.
+
+**Scaling on the queue.** A CloudWatch alarm on the number of waiting messages adds a worker at 5 or more and removes one after 5 quiet minutes. A worker removed mid-job is safe: the message reappears after the visibility timeout and the run resumes from its checkpoint.
+
+### What the apply taught (2026-12-14)
+
+- **`plan` checks the shape, not AWS's rules.** A security group rule's description had an apostrophe ("web's"). `plan` and `validate` were happy; AWS refused it during `apply`, because rule descriptions allow only a small character set.
+- **A failed apply isn't a rollback.** The other 89 resources were already made and recorded in the state. After the fix, the next `apply` added just the one rule. Reading the error and fixing forward beats destroying and starting again.
+- **Setup that lives outside Terraform** (the key, migrations, the store reset, a user) is a runbook, and its steps have an order: the key before the restart, the migrations before logging in. Step 9.4 can automate some of it.
+- **Check the shell before pasting.** PowerShell's `$env:X = ...` and `$task = ...` mean nothing to Git Bash; the empty `$task` turned into "expected one argument".
+- **The proof that the door is shut** is a request that fails: `curl` straight to the load balancer timed out, while the same site through CloudFront worked.
+
+### Test yourself
+1. What is the difference between a task definition and a service?
+2. Which role reads the SSM secrets when a task starts, and which role lets the worker read the queue? Why keep them separate?
+3. Name the two things that stop someone from calling the load balancer directly. Why isn't the security group alone enough?
+4. Which settings keep an SSE stream alive through CloudFront and the load balancer, and what would happen without the api's ping?
+5. Why run migrations as a one-off task instead of when the api starts?
+6. The worker is scaled in while a run is half done. What happens to that run?
+7. `plan` passed, but `apply` failed on one resource. What state is AWS in, and what do you do next?

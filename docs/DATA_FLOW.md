@@ -501,34 +501,53 @@ flowchart LR
     found -->|creates| budget["AWS Budget $10/month<br/>50 · 80 · 100% actual, 100% forecast"]
     found -->|creates| ecr["ECR repositories<br/>backend · store-api · web<br/>immutable tags, scan on push, keep 10"]
     budget -->|"alert emails"| mail["Owner's inbox"]
+    owner -->|"infra/push-images.sh (tag = commit)"| ecr
     owner -->|"terraform apply / destroy, on demand"| appstack["infra/app"]
     appstack -->|state| bucket
     ci["GitHub Actions (9.4, OIDC)"] -.->|"push images"| ecr
 ```
 
-The app stack (Step 9.2, D-049). Created and destroyed on demand: applied, checked and destroyed on 2026-12-13, so it doesn't exist between test sessions. Arrows from the containers stay dashed until 9.3 runs them:
+The app stack (Steps 9.2 and 9.3b, D-049, D-051). Created and destroyed on demand: it ran the whole system on 2026-12-14 and was destroyed after the checks, so it doesn't exist between test sessions. Every arrow below was seen working that day:
 
 ```mermaid
 flowchart LR
-    internet(("Internet<br/>customers · OpenAI"))
+    browser["Browser<br/>customer · staff"] -->|"HTTPS"| cf["CloudFront<br/>d….cloudfront.net<br/>no caching except /_next/static"]
+    cf -->|"HTTP + secret X-Origin-Verify header"| alb
     subgraph vpc["VPC 10.20.0.0/16 (2 AZs)"]
-        subgraph public["public subnets (route to the internet gateway)"]
-            app["containers (9.3)<br/>sg app: out anywhere, in only from the ALB"]
+        subgraph public["public subnets (internet gateway, no NAT)"]
+            alb["ALB :80<br/>sg: CloudFront prefix list only<br/>403 without the header"]
+            web["web (Next.js) :3000"]
+            api["api :8002<br/>api.support-agent.local"]
+            worker["worker<br/>1 to 3 tasks"]
+            store["store-api :8001<br/>store.support-agent.local"]
         end
         subgraph private["private subnets (no route out or in)"]
-            rds[("RDS Postgres 17<br/>support_agent · store<br/>TLS required")]
+            rds[("RDS Postgres 17<br/>support_agent · store<br/>TLS verify-full")]
             valkey[("Valkey<br/>TLS + auth token")]
         end
     end
     sqs["SQS agent-runs<br/>→ agent-runs-dlq after 3 receives"]
-    ssm["SSM /support-agent/*<br/>DATABASE_URL · REDIS_URL · secrets<br/>OPENAI_API_KEY set by hand"]
-    app -.->|"5432, sg db allows only app (9.3)"| rds
-    app -.->|"6379, sg redis allows only app (9.3)"| valkey
-    app -.->|"send / receive jobs (9.3)"| sqs
-    app -.->|"secrets at start (9.3)"| ssm
-    app -.->|"OpenAI calls, through the internet gateway (9.3)"| internet
-    ecr["ECR"] -.->|"images (9.3)"| app
+    ssm["SSM /support-agent/*<br/>OPENAI_API_KEY set by hand"]
+    ecr["ECR (tag = commit)"]
+    openai(("OpenAI"))
+    alb -->|"sg web_in"| web
+    web -->|"sg api_in: messages, SSE, staff actions"| api
+    web -->|"sg store_in: store page"| store
+    api -->|"enqueue"| sqs
+    sqs -->|"job"| worker
+    api --> rds
+    api -->|"read event streams"| valkey
+    worker --> rds
+    worker -->|"publish events"| valkey
+    worker -->|"tools"| store
+    worker -->|"through the internet gateway"| openai
+    store --> rds
+    sqs -->|"queue depth alarm: +1 / -1 worker"| worker
+    ssm -->|"secrets at task start"| public
+    ecr -->|"images"| public
 ```
+
+The owner's setup after each apply: the OpenAI key into SSM, `infra/run-task.sh` for `alembic upgrade head` and `store-reset` (one-off tasks with the same image and secrets), and a staff user through ECS Exec.
 
 ## 9. Where it is heading
 
@@ -581,5 +600,5 @@ flowchart LR
 | 9.1 | New §12: the AWS foundation in `infra/`: `bootstrap` (the S3 state bucket, local state) and `foundation` (a $20 monthly budget with email alerts, three ECR repositories), state in S3 with a native lock file. Applied by the owner on 2026-12-12 in `ap-southeast-2` (the account's organization refuses us-east-1), with a $10 budget; the arrows are solid. Nothing in the running system's flow changed. |
 | 9.2 | §12 gains the app stack: a VPC with public subnets (containers, 9.3) and private ones (RDS Postgres, Valkey) with no NAT, security groups that let only the app reach the data services, the SQS queue and dead-letter queue, and the secrets in SSM. Applied, checked (TLS to both data services from inside the VPC, the dead-letter queue after 3 receives) and destroyed by the owner on 2026-12-13; it exists only during test sessions, and the container arrows stay dashed until 9.3. Nothing in the running system's flow changed. |
 | 9.3a | The four apps now have container images (`backend` for the api and the worker, `store-api`, `web`), run locally by `docker-compose.apps.yml` against the same local services, by service name. `infra/push-images.sh` pushes them to ECR, tagged with the commit. Nothing in the running system's flow changed. |
-| 9.3b | (Written, not applied.) The apps will run on ECS Fargate: browser → CloudFront (HTTPS) → load balancer → web; web → api and store-api by private names; the worker on the queue. §12 is redrawn when it runs. Nothing in the running system's flow changed. |
+| 9.3b | The apps run on ECS Fargate: browser → CloudFront (HTTPS) → load balancer (only CloudFront, with a secret header) → web; web → api and store-api by Cloud Map names; the worker on the queue, scaled by its depth; secrets from SSM, images from ECR. §12's app-stack diagram is redrawn with every arrow solid: applied, checked and destroyed by the owner on 2026-12-14. The flow between the apps is the same as locally. |
 
