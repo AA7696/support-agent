@@ -116,11 +116,15 @@ data "aws_iam_policy_document" "deploy" {
     resources = ["arn:aws:logs:${var.region}:${local.account}:log-group:/support-agent/*:log-stream:*"]
   }
   # A task definition names an execution role and a task role; registering or running it
-  # means handing those roles to ECS. Only the app's own roles, and only to ECS tasks.
+  # means handing those roles to ECS. Only the app's own roles (infra/app/ecs.tf), and only
+  # to ECS tasks. Not support-agent-* : that would include the GitHub roles themselves.
   statement {
-    sid       = "HandTheAppRolesToEcs"
-    actions   = ["iam:PassRole"]
-    resources = ["arn:aws:iam::${local.account}:role/support-agent-*"]
+    sid     = "HandTheAppRolesToEcs"
+    actions = ["iam:PassRole"]
+    resources = [
+      "arn:aws:iam::${local.account}:role/support-agent-ecs-execution",
+      "arn:aws:iam::${local.account}:role/support-agent-*-task",
+    ]
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
